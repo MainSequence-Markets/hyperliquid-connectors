@@ -6,17 +6,33 @@ build-backend = "setuptools.build_meta"
 name = "hyperliquid-connectors"
 version = "0.1.0"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.13,<3.14"
 dependencies = [
-  "fastapi>=0.110,<1",
-  "mainsequence",
+  "fastapi>=0.135,<1",
+  "mainsequence-metatable==0.1.98",
+  "mainsequence>=9.0.49,<10",
+  "mainsequence-command-center[fastapi]>=0.1.0,<0.2",
+  "ms-markets-connectors[fastapi]==0.1.2",
+  "ms-markets==6.6.3",
+  "httpx>=0.28,<1",
+  "SQLAlchemy>=2.0,<3",
+  "psycopg[binary]>=3.2,<4",
   "uvicorn==0.52.4",
   "websockets",
 ]
 
+[project.scripts]
+hyperliquid-connectors = "hyperliquid_connectors.operator:main"
+
+[project.optional-dependencies]
+test = ["ms-markets-connectors[testing]==0.1.2"]
+
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["src*", "api*",]
+where = ["src"]
+include = ["hyperliquid_connectors*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 100                 # Max line length for Ruff/Black.
@@ -67,6 +83,7 @@ ignore = ["E203", "E501"]
 
 [tool.ruff.lint.isort]
 # Treat these as your own packages so they sort as "first-party".
-known-first-party = ["api", "mainsequence", "src"]
-# (If you use a src/ layout, also set: src-paths = ["src"])
-src-paths = ["src", "api"]
+known-first-party = ["api", "hyperliquid_connectors"]
+
+[tool.setuptools.package-data]
+hyperliquid_connectors = ["production.json", "migrations/script.py.mako"]

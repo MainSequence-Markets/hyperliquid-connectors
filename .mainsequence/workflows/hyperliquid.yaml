@@ -1,0 +1,70 @@
+api_version: "3.0.0"
+name: hyperliquid
+scope:
+  environments: [production]
+resources:
+  - key: migrate
+    kind: job
+    access:
+      branches:
+        - repository: MetaTables
+          policy: reader
+    spec:
+      name: hyperliquid-migrate
+      description: Register the private Hyperliquid account ledger before rollout.
+      execution_path: src/jobs/migrate.py
+      cpu_request: "1"
+      memory_request: "2"
+      max_runtime_seconds: 900
+      automatic_redeployment:
+        enabled: true
+        tag_regex: null
+  - key: enrollment
+    kind: job
+    access:
+      branches:
+        - repository: MetaTables
+          policy: reader
+        - repository: ms-markets-backend
+          policy: reader
+    spec:
+      name: hyperliquid-enrollment
+      description: Bind a verified Markets account to a Main Sequence owner or revoke its access.
+      execution_path: src/jobs/enrollment.py
+      cpu_request: "1"
+      memory_request: "2"
+      max_runtime_seconds: 300
+      automatic_redeployment:
+        enabled: true
+        tag_regex: null
+  - key: hyperliquid
+    kind: fastapi
+    access:
+      branches:
+        - repository: MetaTables
+          policy: reader
+        - repository: ms-markets-backend
+          policy: reader
+    spec:
+      source_path: api/app/main.py
+      automatic_deployment: true
+      automatic_redeployment:
+        enabled: true
+        tag_regex: null
+      revision_retention_count: 3
+      min_scale: 0
+      max_scale: 2
+      container_concurrency: 4
+      concurrency_target: 2
+      timeout_seconds: 300
+      public_ingress: []
+      cors_allowed_origins: []
+      mcp_enabled: false
+      env_vars:
+        - name: HYPERLIQUID_STORAGE
+          value: metatables
+execution:
+  steps:
+    image: {prepare_image: hyperliquid}
+    migrate: {run_job: migrate, image_from: image, needs: [image]}
+    deploy: {deploy: hyperliquid, image_from: image, needs: [migrate]}

@@ -1,13 +1,5 @@
-"""FastAPI entrypoint discovered from the CodeRepository's top-level api directory."""
+"""Authenticated read-only release."""
 
-from fastapi import FastAPI
-from mainsequence.client import User
-from mainsequence.server.fastapi import install_request_identity
+from hyperliquid_connectors.application import app
 
-app = FastAPI()
-install_request_identity(app)
-
-
-@app.get("/")
-async def hello() -> dict[str, str]:
-    return {"message": "Hello, world!", "user_uid": User.get_logged_user().uid}
+__all__ = ["app"]

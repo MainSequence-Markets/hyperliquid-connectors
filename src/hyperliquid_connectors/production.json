@@ -1,0 +1,15 @@
+{
+  "calendar_uid": "7d87fd34-185d-4a09-a7c4-4cdb6c7c9692",
+  "margin_asset_uid": "139d3f81-40b0-406e-8259-d669b55102f3",
+  "settlement_asset_uid": "139d3f81-40b0-406e-8259-d669b55102f3",
+  "collateral_identifier": "HYPERLIQUID:USDC",
+  "quote_unit": "USD",
+  "contracts": {
+    "ETH": {
+      "native_id": 1,
+      "sz_decimals": 4,
+      "underlying_index_uid": "d9b1e973-8aaa-47df-9497-36fdfc6f375b",
+      "asset_uid": "efb33949-557f-48ef-96af-adde4f5e6310"
+    }
+  }
+}

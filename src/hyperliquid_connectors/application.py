@@ -1,0 +1,189 @@
+"""Authenticated read-only API. Only authorized Markets writes are possible."""
+
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+from uuid import UUID
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from mainsequence.client import User
+from mainsequence.server.fastapi import install_request_identity
+from mainsequence_command_center.fastapi import api_error, dependency_unavailable, not_found
+from ms_markets_connectors.contracts.account_sync import (
+    ACCOUNT_SYNC_PATH,
+    OPERATION_PATH,
+    AccountSyncOperation,
+)
+from ms_markets_connectors.contracts.resources import CapabilityCatalogResponse, CapabilitySummary
+from ms_markets_connectors.services.ownership import AccountOwner
+
+from .hosted import HostedLedger
+from .ledger import Busy, Ledger
+from .markets import MarketsPublisher
+from .venue import InfoReader
+
+logger = logging.getLogger(__name__)
+
+
+def database():
+    url = os.environ["HYPERLIQUID_DATABASE_URL"]
+    if not url.startswith("postgresql+psycopg://"):
+        raise ValueError("A PostgreSQL database using psycopg is required")
+    return Ledger(url)
+
+
+def publisher():
+    config = json.loads(Path(os.environ["HYPERLIQUID_MARKETS_CONFIG"]).read_text())
+    return MarketsPublisher.from_config(config)
+
+
+@dataclass(frozen=True)
+class Runtime:
+    ledger: Ledger | HostedLedger
+    reader: InfoReader
+    markets: MarketsPublisher
+
+    def ready(self):
+        return self.ledger.ready() and self.markets.ready()
+
+    def sync(self, uid, actor):
+        def capture(address, *, since_ms):
+            # Ledger.run has already authorized the local binding and claimed the account.
+            self.markets.verify_account(uid, address)
+            return self.reader.read(address, since_ms=since_ms)
+
+        return self.ledger.run(uid, actor, capture, self.markets.publish)
+
+
+def configured():
+    if os.getenv("HYPERLIQUID_STORAGE") == "metatables":
+        from .production import production_publisher
+
+        return Runtime(HostedLedger(), InfoReader(), production_publisher())
+    components = Runtime(database(), InfoReader(), publisher())
+    if not components.ledger.ready():
+        raise RuntimeError("Run the provider migration before serving")
+    return components
+
+
+def owner():
+    user = User.get_requester() or User.get_logged_user()
+    return AccountOwner.main_sequence_user(user.uid)
+
+
+def create_app(runtime: Runtime | None = None):
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            app.state.runtime = runtime or configured()
+        except Exception as exc:
+            logger.error("Setup failed (%s)", type(exc).__name__)
+            raise RuntimeError("Provider startup failed. Check configuration and schema.") from None
+        try:
+            yield
+        finally:
+            if runtime is None and isinstance(app.state.runtime.ledger, Ledger):
+                app.state.runtime.ledger.engine.dispose()
+
+    app = FastAPI(title="Hyperliquid read-only perpetuals", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, exc):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": {"code": "invalid_request", "message": "Invalid request."}},
+        )
+
+    @app.get("/v1/project-state/capabilities")
+    def capabilities() -> CapabilityCatalogResponse:
+        summary = CapabilitySummary(
+            key="accounts",
+            name="Accounts",
+            purpose="Read original Hyperliquid perpetuals and publish verified holdings",
+            contents=["holdings", "recent fill coverage"],
+            actions=["sync"],
+            surfaces=["api"],
+            availability="partial",
+        )
+        return CapabilityCatalogResponse(
+            capabilities=[summary], features=[{"id": summary.key, "status": summary.availability}]
+        )
+
+    @app.get("/v1/project-state/readiness")
+    def readiness():
+        try:
+            if app.state.runtime.ready():
+                return {"ready": True}
+        except Exception as exc:
+            logger.error("Readiness failed (%s)", type(exc).__name__)
+        raise dependency_unavailable()
+
+    def invoke(action, uid):
+        actor = owner()
+        clock = monotonic()
+        result = "unavailable"
+        operation_id = None
+        rt = app.state.runtime
+        try:
+            if action == "sync":
+                operation = rt.sync(uid, actor)
+            elif action == "recover":
+                operation = rt.ledger.recover(uid, actor, rt.markets.publish)
+            else:
+                operation = rt.ledger.get(uid, actor)
+            if operation is None:
+                raise PermissionError
+            operation_id = operation.operation_uid
+            result = operation.status
+            return operation
+        except PermissionError:
+            result = "not_found"
+            raise not_found("Resource not found.") from None
+        except Busy as exc:
+            result = "busy"
+            operation_id = exc.operation_uid
+            error = api_error(
+                status_code=409,
+                code="capture_pending",
+                message="Check the pending operation before retrying.",
+            )
+            if operation_id:
+                error.headers = {"Location": OPERATION_PATH.format(operation_uid=operation_id)}
+            raise error from None
+        except Exception as exc:
+            logger.error("Dependency failed during %s (%s)", action, type(exc).__name__)
+            raise dependency_unavailable() from None
+        finally:
+            logger.info(
+                "connector_request",
+                extra={
+                    "action": action,
+                    "operation_uid": operation_id,
+                    "outcome": result,
+                    "duration_ms": round((monotonic() - clock) * 1000),
+                },
+            )
+
+    @app.post(ACCOUNT_SYNC_PATH)
+    def sync(account_uid: UUID) -> AccountSyncOperation:
+        return invoke("sync", str(account_uid))
+
+    @app.get(OPERATION_PATH)
+    def get(operation_uid: UUID) -> AccountSyncOperation:
+        return invoke("get", str(operation_uid))
+
+    @app.post(OPERATION_PATH + "/actions/recover")
+    def recover(operation_uid: UUID) -> AccountSyncOperation:
+        return invoke("recover", str(operation_uid))
+
+    install_request_identity(app)
+    return app
+
+
+app = create_app()

@@ -1,31 +1,105 @@
-# hyperliquid-connectors
+# Hyperliquid read-only perpetuals connector
 
+The service reads the [public Info endpoint](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)
+for the original mainnet perpetuals universe. It has no exchange signing keys
+or order routes. An authorized operator provisions instruments and accounts in
+Markets. The API records private bindings, sync operations and fill evidence
+through MetaTables and publishes snapshots through Markets. The initial
+Production configuration covers ETH perpetuals. Unknown contracts refuse a
+capture before publication.
 
+## Deployment
 
-## Quickstart
+The Production branch uses `.mainsequence/workflows/hyperliquid.yaml`.
+The private API, migration Job and manual enrollment Job use the platform's
+workload identities. A successful migration on the candidate image is required
+before rollout. The branch owns the `hyperliquid` namespace. Only the API
+and enrollment Job need access to Markets. The workflow enables no public
+ingress, execution, MCP tools or recurring Jobs.
 
+The migration adds three tables. Roll back via a reviewed compatible code
+revision that preserves the tables, workflow keys and private history.
+Do not downgrade hosted tables from a workstation.
 
+Use `src/hyperliquid_connectors/production.json` only with its verified
+Environment and branch. Use the operator's `plan` and `register --approved-plan`
+commands with `HYPERLIQUID_MARKETS_CONFIG` when adding approved contracts.
+Verify collateral, oracle, calendar, ordered universe ID and precision.
+The service uses the published `ms-markets-connectors==0.1.2` plus a local
+holdings module until the package includes the set-aware helpers.
 
-```bash
-# from the repo root
-pip install -e .
-# or, if uv is available:
-uv pip install -e .
-```
+## Enrollment and access
 
-The scaffold intentionally does not generate `requirements.txt` or `uv.lock`.
-Dependency policy belongs to the code repository and can be added explicitly when needed.
+Restrict enrollment Job runner access to trusted operators. Verify authority
+over the address outside the service. Provision or identify the active
+non-paper Markets account named by the stable identifier
+`HYPERLIQUID:PERP:<lowercase address>`. Run `hyperliquid-enrollment` with
+`enroll --account-uid <account UUID> --owner-uid <user UUID>`. The Job obtains
+the public address from Markets. It refuses to reassign or reactivate a
+binding. Run it with `revoke` and the same arguments to revoke access.
+Do not use the standalone PostgreSQL operator to modify the hosted binding.
 
-## FastAPI application
+Call the release with the Main Sequence SDK. Caller identity comes from
+verified platform authentication. The body cannot supply an owner or address.
+Check readiness and the saved operation, then compare the receipt against
+Markets. A successful HTTP status alone does not establish a successful sync.
 
-The starter API is [api/app/main.py](api/app/main.py). Its location is part of
-the Main Sequence discovery contract: deployable FastAPI applications use
-`api/<name>/main.py` from the CodeRepository root. Keep the application under `api/` so
-CodeRepository resource discovery can find it and associate it with the pushed Git
-commit used by the CodeRepository image.
+## Test locally
 
-Run the starter locally from the CodeRepository root:
+Install `requirements.txt` and pytest with Python 3.13 and run
+`python -m pytest -q`. Tests exercise the migration and compiled guarded
+writes against disposable storage. The standalone PostgreSQL adapter uses
+`HYPERLIQUID_DATABASE_URL` and `HYPERLIQUID_MARKETS_CONFIG`. It is independent
+of the MetaTables ledger. Only point `HYPERLIQUID_TEST_POSTGRES_URL` at a
+disposable PostgreSQL instance.
 
-```bash
-uvicorn api.app.main:app --host 127.0.0.1 --port 8001
-```
+| Authenticated route | Behavior |
+| --- | --- |
+| `GET /v1/project-state/capabilities` | Lists partial accounts support. |
+| `GET /v1/project-state/readiness` | Verifies the private schema and pinned Markets dependencies. |
+| `POST /v1/accounts/{account_uid}/actions/sync` | Bodyless capture for the owner. Check the returned operation status even on HTTP 200. |
+| `GET /v1/operations/{operation_uid}` | Reads a saved result. Unknown, revoked and other-owner lookups return 404. |
+| `POST /v1/operations/{operation_uid}/actions/recover` | Resumes the stored observation after a failure or expired claim. No new venue read. |
+
+Local requests use a valid SDK bearer token. Hosted requests use the SDK's
+verified caller and requester. The caller cannot supply an owner or venue
+address in the request.
+
+## Operational limits and recovery
+
+- The venue limits [historical fills](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)
+  to the most recent 10,000, in pages of up to 2,000. History is always marked
+  partial. Mixed markets count toward paging limits. An unpageable timestamp
+  stops capture. Historical quantities retain their original precision.
+  A changed trade under the same account, coin and ID fails the transaction.
+- A short publishes a positive quantity with direction `-1`. When the last
+  position closes, the service creates an empty Markets `AccountHoldingsSet`
+  at the observation time. Verified flat syncs return a new set UID and zero
+  rows. Exact replay preserves the UID. Never infer a cash position from equity.
+  A legacy null UID is local-only evidence. Run a fresh sync with a later
+  venue timestamp to establish a published state.
+- For an authorized connector account, call
+  `hyperliquid_connectors.holdings.read_snapshot(account_uid)`
+  on the configured remote backend. A missing set returns `None`. A flat
+  set has `holdings == []`. Supply `at` for the historical observation.
+  Markets 6.6.3 selects the last **row** on an undated
+  `AccountHoldingsSnapshots.get` call. It can still show the prior short.
+  The Markets `GET /api/v1/account/{account_uid}/holdings/by-fund/` route
+  selects the latest **set**. Check `source_account_holdings_set_uid`,
+  date, fund holdings and residuals when verifying a close.
+- A concurrent sync returns 409 and a `Location` pointing to the operation.
+  If a process stops before responding, a later sync exposes the same pending
+  operation. Wait for the worker lease (360 seconds on the hosted service) before recovery.
+  Recover `publication_unresolved` with the same operation UID. Verify the
+  contract and any existing Markets snapshot before retrying. A request may
+  be sent again after a lost response. Markets publication uses the frozen
+  account and time, readback and `overwrite=false`. Investigate disagreements
+  before resuming. Never clear a pending row to bypass a conflict.
+- Revoke future access with the enrollment Job.
+  Quiesce in-flight calls first. Revocation keeps audit history and blocks
+  re-enrollment. It cannot retract an already sent publication.
+- Monitor request latency, failed captures, coverage, active operation age and
+  Markets dependency failures. Restore the last compatible image, configuration
+  and lock on rollback. Check the schema and reconcile pending work before
+  resuming. No signing, asset transfers, execution, target allocation or
+  portfolio calculation is part of this deployment.
