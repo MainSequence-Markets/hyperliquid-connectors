@@ -68,6 +68,16 @@ class Double:
         match resource, operation:
             case "account", "get_by_unique_identifier" | "get_by_uid":
                 return self.account
+            case "account", "get_many_by_unique_identifier":
+                assert self.account and args["unique_identifiers"] == [
+                    self.account["unique_identifier"]
+                ]
+                return {self.account["unique_identifier"]: self.account}
+            case "account-holdings", "get_many":
+                assert args["account_uid"] == self.account["uid"]
+                return [
+                    self.snapshots[k] for k in sorted(self.snapshots, reverse=True)[: args["limit"]]
+                ]
             case "account", "create":
                 assert self.account is None
                 self.account = dict(uid=str(uuid4()), **args)

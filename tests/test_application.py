@@ -14,7 +14,8 @@ from ms_markets_connectors.contracts.account_sync import (
     AccountSyncOperation,
 )
 from ms_markets_connectors.services.ownership import AccountOwner
-from reader_checks import assert_reader_readback, assert_reader_surface
+from ms_markets_connectors.testing.reader import assert_reader_readback, assert_reader_surface
+from test_hosted import empty_hosted_store as empty_hosted_store
 from test_ledger import url as url
 from test_markets import ADDRESS, UNIVERSE
 from test_markets import api as api
@@ -98,7 +99,20 @@ def test_release_round_trip(live_components, api):
     env = live_components
     app = env.server()
     assert_reader_surface(
-        app, additional={("GET", READY), ("POST", OPERATION_PATH + "/actions/recover")}
+        app,
+        additional={
+            ("GET", READY),
+            ("POST", OPERATION_PATH + "/actions/recover"),
+            ("GET", "/v1/accounts"),
+            ("GET", "/v1/accounts/discovery"),
+            ("POST", "/v1/accounts"),
+            ("POST", "/v1/accounts/registration/preflight"),
+            ("GET", "/v1/accounts/{account_uid}"),
+            ("GET", "/v1/accounts/{account_uid}/holdings"),
+            ("GET", "/v1/accounts/{account_uid}/holdings/latest"),
+            ("GET", "/v1/accounts/{account_uid}/holdings/discovery"),
+            ("GET", "/v1/accounts/{account_uid}/holdings/latest/discovery"),
+        },
     )
     with client(app) as owner:
         assert owner.get(READY).json() == {"ready": True}
@@ -188,7 +202,7 @@ def test_mismatched_registered_address_blocks_info(live_components, api):
     assert not env.calls and not api.requests
 
 
-def test_requester_precedes_caller(live_components, monkeypatch):
+def test_requester_precedes_caller(live_components, monkeypatch, empty_hosted_store, api):
     """Verify local test assertions with the SDK's hosted middleware."""
     from time import time
 
@@ -239,6 +253,60 @@ def test_requester_precedes_caller(live_components, monkeypatch):
         assert session.post(env.sync, headers=assertion(str(uuid4()))).status_code == 404
         assert not env.calls
         assert session.post(env.sync, headers=assertion(USER)).json()["status"] == "succeeded"
+
+    # Start with a new Markets account and the hosted MetaTables ledger. The signed
+    # requester owns registration and readback, even when the caller is a gateway.
+    api.account = None
+    api.headers.clear()
+    api.snapshots.clear()
+    env.calls.clear()
+    runtime = Runtime(empty_hosted_store, env.reader, env.markets, {ADDRESS: USER})
+    body = {"account_name": "Hosted", "address": ADDRESS, "network": "mainnet"}
+    with TestClient(create_app(runtime)) as session:
+        accounts = "/v1/accounts"
+        assert session.post(accounts, headers=assertion(caller), json=body).status_code == 404
+        assert session.get(accounts, headers=assertion(caller)).json()["items"] == []
+        assert not env.calls
+        review = session.post(
+            accounts + "/registration/preflight", headers=assertion(USER), json=body
+        )
+        assert review.json()["allowed"] and not api.account
+        registered = session.post(accounts, headers=assertion(USER), json=body)
+        assert registered.status_code == 201
+        uid = registered.json()["account_uid"]
+        detail = accounts + "/" + uid
+        assert session.get(accounts, headers=assertion(USER)).json()["items"][0]["uid"] == uid
+        assert session.get(detail, headers=assertion(caller)).status_code == 404
+        op = session.post(detail + "/actions/sync", headers=assertion(USER)).json()
+        assert op["status"] == "succeeded"
+        assert (
+            session.get(detail + "/holdings/latest", headers=assertion(USER)).json()["items"][0][
+                "direction"
+            ]
+            == -1
+        )
+    reopened = Runtime(application.HostedLedger(), env.reader, env.markets, {ADDRESS: USER})
+    with TestClient(create_app(reopened)) as session:
+        assert session.get(detail, headers=assertion(USER)).json()["status"] == "Positions open"
+        env.state["assetPositions"].clear()
+        env.state["time"] += 1
+        assert (
+            session.post(detail + "/actions/sync", headers=assertion(USER)).json()["result"][
+                "holdings_rows"
+            ]
+            == 0
+        )
+        assert (
+            session.get(detail + "/holdings/latest", headers=assertion(USER)).json()["items"] == []
+        )
+        assert (
+            session.get(detail + "/holdings", headers=assertion(USER)).json()["items"][0][
+                "direction"
+            ]
+            == -1
+        )
+        reopened.ledger.revoke(uid, OWNER)
+        assert session.post(accounts, headers=assertion(USER), json=body).status_code == 404
 
 
 def test_configured_entry_point(url, bound, monkeypatch, tmp_path):

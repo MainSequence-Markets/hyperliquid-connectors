@@ -114,7 +114,7 @@ class MarketsPublisher:
         return account
 
     def provision_account(self, address: str, account_name: str) -> str:
-        """Operator only. Never reactivate or rename an existing account."""
+        """Requires operator authorization. Never reactivate or rename an existing account."""
         key = _account_key(address)
         row = Account.get_by_unique_identifier(key)
         if row is None:
@@ -239,6 +239,15 @@ class MarketsPublisher:
             row["status"] != "unchanged" for row in self._inspect(contracts, universe).values()
         ):
             raise ValueError("Unregistered or incompatible contract")
+
+    def unresolved(self, report: dict) -> list[str]:
+        required = {coin for coin, size in report["positions"].items() if Decimal(size)}
+        known = {
+            coin: self.config.contracts[coin] for coin in required if coin in self.config.contracts
+        }
+        if known:
+            self._require_registered(known, report["universe"])
+        return sorted(required - known.keys())
 
     def ready(self) -> bool:
         self._require_registered(self.config.contracts, None)

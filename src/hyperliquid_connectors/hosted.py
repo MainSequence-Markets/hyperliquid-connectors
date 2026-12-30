@@ -18,6 +18,7 @@ from ms_markets_connectors.contracts.account_sync import AccountSyncOperation
 
 from .ledger import (
     Busy,
+    _binding_pages,
     _economics,
     _fill_batch,
     _freeze,
@@ -109,6 +110,38 @@ class HostedLedger:
         if len(rows) != 1:
             raise PermissionError
         return rows[0]
+
+    def binding(self, uid, owner):
+        return self._binding(uid, owner)["address"]
+
+    def owned_bindings(self, owner):
+        query = sa.select(bindings.c.uid, bindings.c.address, bindings.c.checkpoint).where(
+            bindings.c.owner == _actor(owner), bindings.c.revoked.is_(False)
+        )
+        return _binding_pages(query, bindings.c.uid, _read)
+
+    def registration_uid(self, address, owner):
+        rows = _read(sa.select(bindings.c.uid).filter_by(address=address))
+        if not rows:
+            return None
+        uid = rows[0]["uid"]
+        if self.binding(uid, owner) != address:
+            raise PermissionError
+        return uid
+
+    def last_published(self, uid, owner):
+        self._binding(uid, owner)
+        rows = _read(
+            sa.select(operations.c.payload)
+            .where(
+                operations.c.account == uid,
+                operations.c.owner == _actor(owner),
+                operations.c.observation.is_not(None),
+            )
+            .order_by(operations.c.observation.desc())
+            .limit(2)
+        )
+        return [row["payload"] for row in rows]
 
     def enroll(self, uid, owner, address):
         if not re.fullmatch("0x[0-9a-f]{40}", address) or str(UUID(uid)) != uid:

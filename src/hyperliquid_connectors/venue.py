@@ -213,7 +213,14 @@ class InfoReader:
                 asset.model_dump() for asset in _catalog(client, time.monotonic() + 15).values()
             ]
 
+    def review(self, address: str) -> dict:
+        """Registration checks positions and equity without collecting trade history."""
+        return self._read(address, since_ms=None, include_fills=False)
+
     def read(self, address: str, *, since_ms: int | None = None) -> dict:
+        return self._read(address, since_ms=since_ms, include_fills=True)
+
+    def _read(self, address: str, *, since_ms: int | None, include_fills: bool) -> dict:
         if not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
             raise ValueError("Invalid address")
         if since_ms is not None and (type(since_ms) is not int or since_ms < 0):
@@ -238,7 +245,10 @@ class InfoReader:
                 if pos.coin in positions:
                     raise VenueError("Duplicate position")
                 positions[pos.coin] = pos.szi
-            fills, coverage = _history(client, deadline, address, start, state.time, assets)
+            if include_fills:
+                fills, coverage = _history(client, deadline, address, start, state.time, assets)
+            else:
+                fills, coverage = [], "not requested"
         _remaining(deadline)
         return {
             "address": address,

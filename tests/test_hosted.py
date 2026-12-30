@@ -1,5 +1,6 @@
 """Exercise compiled statements locally. The platform owns execution on hosted databases."""
 
+import json
 from copy import deepcopy
 from functools import partial
 from uuid import uuid4
@@ -23,8 +24,9 @@ OTHER = AccountOwner.main_sequence_user(str(uuid4()))
 
 
 @pytest.fixture
-def live_store(monkeypatch):
-    engine = sa.create_engine("sqlite://")
+def empty_hosted_store(monkeypatch, tmp_path):
+    # The HTTP worker and test thread must observe the same guarded transactions.
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/hosted.db")
     with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
         first.upgrade()
     for name in ("compile_sqlalchemy_statement", "compile_sqlalchemy_statements"):
@@ -56,9 +58,14 @@ def live_store(monkeypatch):
     monkeypatch.setattr(MetaTable, "execute_transaction", write)
     store = hosted.HostedLedger()
     assert store.ready()
-    store.enroll(UID, OWNER, ADDRESS)
     yield store
     engine.dispose()
+
+
+@pytest.fixture
+def live_store(empty_hosted_store):
+    empty_hosted_store.enroll(UID, OWNER, ADDRESS)
+    return empty_hosted_store
 
 
 def test_hosted_open_flat_restart_revocation(live_store):
@@ -109,3 +116,18 @@ def test_wrong_environment(monkeypatch):
     monkeypatch.setattr(production, "resolve_organization_environment_uid", lambda *_: str(uuid4()))
     with pytest.raises(RuntimeError):
         production.production_publisher()
+
+
+def test_hosted_owner_scoping(live_store):
+    db = live_store
+    assert db.owned_bindings(OWNER)[0]["uid"] == UID
+    assert not db.owned_bindings(OTHER)
+    address = db.binding(UID, OWNER)
+    assert db.registration_uid(address, OWNER) == UID
+    with pytest.raises(PermissionError):
+        db.registration_uid(address, OTHER)
+    db.run(UID, OWNER, lambda *a, **kw: SNAP, lambda *_: SET)
+    assert json.loads(db.last_published(UID, OWNER)[0])["result"]["holdings_set_uid"] == SET
+    db.revoke(UID, OWNER)
+    with pytest.raises(PermissionError):
+        db.last_published(UID, OWNER)

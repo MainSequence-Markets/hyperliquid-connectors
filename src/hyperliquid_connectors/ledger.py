@@ -222,6 +222,17 @@ def _verified_replay(old, payload, frozen, added):
     return result
 
 
+def _binding_pages(query, key, read):
+    """Use a stable keyset and bounded ledger requests before joining Markets names."""
+    rows = []
+    query = query.order_by(key).limit(100)
+    while True:
+        page = read(query.where(key > rows[-1]["uid"]) if rows else query)
+        rows.extend(page)
+        if len(page) < 100:
+            return rows
+
+
 class Ledger:
     def __init__(self, url, *, environment="mainnet", lease_seconds=300):
         if not environment or lease_seconds <= 0:
@@ -324,6 +335,45 @@ class Ledger:
     def binding(self, uid, owner):
         with self.engine.connect() as db:
             return self._binding(db, uid, owner)["address"]
+
+    def owned_bindings(self, owner):
+        with self.engine.connect() as db:
+            query = (
+                sa.select(bindings.c.uid, bindings.c.address, bindings.c.checkpoint)
+                .where(
+                    bindings.c.source == source,
+                    bindings.c.environment == self.environment,
+                    bindings.c.revoked.is_(False),
+                )
+                .filter_by(**owner.column_values())
+            )
+            return _binding_pages(query, bindings.c.uid, lambda q: db.execute(q).mappings().all())
+
+    def registration_uid(self, address, owner):
+        with self.engine.connect() as db:
+            uid = db.execute(
+                sa.select(bindings.c.uid).filter_by(
+                    source=source, environment=self.environment, address=address
+                )
+            ).scalar_one_or_none()
+            if uid is not None:
+                self._binding(db, uid, owner)
+            return uid
+
+    def last_published(self, uid, owner):
+        with self.engine.connect() as db:
+            self._binding(db, uid, owner)
+            return (
+                db.execute(
+                    sa.select(operations.c.payload)
+                    .filter_by(account=uid, **owner.column_values())
+                    .where(operations.c.observation.is_not(None))
+                    .order_by(operations.c.observation.desc())
+                    .limit(2)
+                )
+                .scalars()
+                .all()
+            )
 
     def revoke(self, uid, owner):
         with self._write() as db:
