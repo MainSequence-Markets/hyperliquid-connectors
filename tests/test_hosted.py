@@ -139,3 +139,15 @@ def test_hosted_owner_scoping(live_store):
     db.revoke(UID, OWNER)
     with pytest.raises(PermissionError):
         db.last_published(UID, OWNER)
+
+
+def test_revoke_during_publication_fences_completion(live_store):
+    def revoke(uid, snapshot):
+        live_store.revoke(uid, OWNER)
+        return SET
+
+    with pytest.raises(Busy):
+        live_store.run(UID, OWNER, lambda *a, **kw: SNAP, revoke)
+    assert not live_store.owned_bindings(OWNER)
+    (row,) = hosted._read(sa.select(hosted.operations))
+    assert json.loads(row["payload"])["status"] != "succeeded"

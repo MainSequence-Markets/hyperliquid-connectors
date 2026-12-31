@@ -5,6 +5,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from uuid import UUID
@@ -29,6 +30,7 @@ from ms_markets_connectors.contracts.explorer import (
 )
 from ms_markets_connectors.contracts.resources import CapabilitySummary
 from ms_markets_connectors.services.ownership import AccountOwner
+from ms_markets_connectors.services.sync_context import SyncContext, current_sync
 
 from .account_routes import account_router
 from .binding import Wallet
@@ -65,17 +67,22 @@ class Runtime:
         return self.ledger.ready() and self.markets.ready()
 
     def sync(self, uid, actor):
+        ctx = current_sync() or SyncContext()
+
         def capture(address, *, since_ms):
             # Ledger.run has already authorized the local binding and claimed the account.
-            self.markets.verify_account(uid, address)
+            with ctx.measure("verify_before_read"):
+                self.markets.verify_account(uid, address)
             wallet = Wallet.parse(address, actor)
-            report = self.reader.read(wallet.address, network=wallet.network, since_ms=since_ms)
+            with ctx.measure("venue"):
+                report = self.reader.read(wallet.address, network=wallet.network, since_ms=since_ms)
             if report["address"] != wallet.address:
                 raise ValueError("Unexpected address")
             # Freeze the complete locator so replay cannot cross owners or networks.
             return dict(report, address=address)
 
-        return self.ledger.run(uid, actor, capture, self.markets.publish)
+        with ctx.activate():
+            return self.ledger.run(uid, actor, capture, partial(self.markets.publish, fresh=True))
 
 
 def configured():
@@ -231,8 +238,13 @@ def create_app(runtime: Runtime | None = None):
             )
 
     @app.post(ACCOUNT_SYNC_PATH)
-    def sync(account_uid: UUID) -> AccountSyncOperation:
-        return invoke("sync", str(account_uid))
+    def sync(request: Request, account_uid: UUID) -> AccountSyncOperation:
+        with SyncContext(timeout=270).activate() as ctx:
+            try:
+                return invoke("sync", str(account_uid))
+            finally:
+                fields = request.scope.setdefault("state", {}).setdefault("platform_log_fields", {})
+                fields.setdefault("data", {})["sync"] = ctx.metrics()
 
     @app.get(OPERATION_PATH)
     def get(operation_uid: UUID) -> AccountSyncOperation:

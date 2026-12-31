@@ -327,3 +327,61 @@ def test_empty_catalog_all_active_contracts(api):
     )
     assert len(api.futures) == len(api.indices) == len(api.requests[0].positions) == 90
     assert len({r["asset_uid"] for r in api.futures}) == 90
+
+
+def test_warm_book_reuses_verified_ids_and_rechecks_terms(api, bound, monkeypatch):
+    from ms_markets_connectors.services.sync_context import SyncContext
+
+    service, uid = bound
+    live = dict(
+        SNAPSHOT, universe=[*UNIVERSE, {"name": "M", "szDecimals": 2}], positions={"M": "1"}
+    )
+    with SyncContext().activate() as ctx:
+        first = service.publish(uid, live, fresh=True)
+    counts = ctx.metrics()["counts"]
+    assert counts["instrument_misses"] == counts["contract_creates"] == 1
+    assert counts["lookup_reuse"] >= 2
+    calls = []
+    previous = api.run_row_operation
+
+    def track(resource, operation, args):
+        calls.append((resource, operation))
+        return previous(resource, operation, args)
+
+    monkeypatch.setattr(api, "run_row_operation", track)
+    second = dict(live, time_ms=live["time_ms"] + 1)
+    with SyncContext().activate() as ctx:
+        assert service.publish(uid, second, fresh=True) != first
+    counts = ctx.metrics()["counts"]
+    assert counts["instrument_hits"] == 1 and counts["instrument_misses"] == 0
+    assert counts["markets"] == 5
+    assert sorted(calls) == sorted(
+        [
+            ("account", "get_by_uid"),
+            ("future", "filter"),
+            ("asset-calendar", "calendars_of"),
+            ("account-holdings", "get"),
+        ]
+    )
+    api.futures[-1]["metadata"]["native_id"] = 9
+    with pytest.raises(ValueError):
+        service.publish(uid, dict(second, time_ms=second["time_ms"] + 1), fresh=True)
+    assert len(api.requests) == 2
+    assert not service.instruments._cache
+
+
+def test_changed_precision_and_account_state_bypass_cached_identity(api, bound):
+    service, uid = bound
+    live = dict(
+        SNAPSHOT, universe=[*UNIVERSE, {"name": "M", "szDecimals": 2}], positions={"M": "1"}
+    )
+    service.publish(uid, live, fresh=True)
+    changed = dict(
+        live, time_ms=live["time_ms"] + 1, universe=[*UNIVERSE, {"name": "M", "szDecimals": 3}]
+    )
+    with pytest.raises(ValueError):
+        service.publish(uid, changed, fresh=True)
+    api.account["account_is_active"] = False
+    with pytest.raises(ValueError):
+        service.publish(uid, dict(live, time_ms=live["time_ms"] + 2), fresh=True)
+    assert len(api.requests) == 1

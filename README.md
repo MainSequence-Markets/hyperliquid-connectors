@@ -88,6 +88,24 @@ The shared explorer models and set-aware holdings functions come from
 the pinned `ms-markets-connectors==0.1.5.dev12` PyPI build of commit
 `a8dcb1f`. Install from `requirements.txt` to reproduce the deployed version.
 
+## Sync performance and verification
+
+An authorized sync measures the venue, account verification, instrument
+resolution and publication stages in the HTTP completion log under
+`data.sync`. Counters track logical calls, verified cache hits and misses.
+The elapsed timer includes ledger work. Compare the same HTTP or operation
+clock for each run. Keep cold registration separate from reuse.
+
+Each publisher retains verified public contract identities for at most
+120 seconds, keyed by network, native terms and configuration. It checks
+current future terms and calendar links on every open book. Overlapping
+instrument registrations coordinate within the publisher. Recovery refreshes
+identities and checks for an exact prior snapshot before writing. A fresh
+capture uses immutable registration and verifies the returned set against
+its exact nonempty rows. Flat observations still require an explicit header.
+The hosted ledger checks the active lease, owner and revocation atomically
+when it commits the result. No account authorization or credentials are cached.
+
 ## Enrollment and access
 
 Use the site for normal registration. The legacy enrollment Job is restricted

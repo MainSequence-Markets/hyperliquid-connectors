@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 
 import httpx
+from ms_markets_connectors.services.sync_context import current_sync
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 _INFO = {
@@ -49,6 +50,8 @@ def _fetch(client, deadline, body, model):
         timeout = min(5.0, _remaining(deadline))
         delay = 0.5 * 2**attempt
         try:
+            if ctx := current_sync():
+                ctx.count("venue")
             with client.stream("POST", "/info", json=body, timeout=timeout) as response:
                 if response.status_code == 200:
                     if response.headers.get("content-encoding", "identity") != "identity":

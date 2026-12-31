@@ -9,6 +9,7 @@ from ms_markets_connectors.services.instrument_sync import (
     ensure_catalog_rows,
     perpetual_universe,
 )
+from ms_markets_connectors.services.sync_context import counted
 from msm.api.indices import Index
 from pydantic import BaseModel
 
@@ -74,7 +75,8 @@ def resolve_oracles(network: Network, symbols: list[str]) -> dict[str, UUID]:
 
     def verified(keys):
         rows = markets.read_in_batches(
-            lambda batch: Index.get_many_by_unique_identifier(batch).values(), keys
+            lambda batch: counted("markets", Index.get_many_by_unique_identifier, batch).values(),
+            keys,
         )
         result = {}
         for row in rows:
@@ -90,7 +92,9 @@ def resolve_oracles(network: Network, symbols: list[str]) -> dict[str, UUID]:
 
     def create(key):
         label = "Hyperliquid Testnet" if network == "testnet" else "Hyperliquid"
-        return Index.create(
+        return counted(
+            "markets",
+            Index.create,
             unique_identifier=key,
             index_type="crypto",
             display_name=f"{label} {names[key]} oracle (USD)",

@@ -14,7 +14,7 @@ dependencies = [
   "mainsequence-metatable==0.1.98",
   "mainsequence>=9.0.49,<10",
   "mainsequence-command-center[fastapi]>=0.1.0,<0.2",
-  "ms-markets-connectors[fastapi]==0.1.5.dev12",
+  "ms-markets-connectors[fastapi]==0.1.5.dev13",
   "ms-markets==6.6.3",
   "httpx>=0.28,<1",
   "SQLAlchemy>=2.0,<3",
@@ -27,7 +27,7 @@ dependencies = [
 hyperliquid-connectors = "hyperliquid_connectors.operator:main"
 
 [project.optional-dependencies]
-test = ["ms-markets-connectors[testing]==0.1.5.dev12"]
+test = ["ms-markets-connectors[testing]==0.1.5.dev13"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

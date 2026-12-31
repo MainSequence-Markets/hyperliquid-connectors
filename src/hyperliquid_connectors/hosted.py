@@ -14,6 +14,7 @@ from metatables.compiled_sql.v1 import (
     compile_sqlalchemy_statements,
 )
 from ms_markets_connectors.contracts.account_sync import AccountSyncOperation
+from ms_markets_connectors.services.sync_context import counted
 
 from .binding import Wallet
 from .ledger import (
@@ -36,7 +37,7 @@ bindings, fills, operations = (model.__table__ for model in (Binding, Fill, Oper
 
 def _read(query):
     statement = compile_sqlalchemy_statement(query, operation="select")
-    return MetaTable.execute_operation(statement)["rows"]
+    return counted("ledger_reads", MetaTable.execute_operation, statement)["rows"]
 
 
 def _write(*statements):
@@ -45,7 +46,7 @@ def _write(*statements):
         operation="update",
     )
     try:
-        MetaTable.execute_transaction(transaction)
+        counted("ledger_writes", MetaTable.execute_transaction, transaction)
     except MetaTableTransactionGuardError:
         raise Busy(None) from None
 
@@ -305,13 +306,26 @@ class HostedLedger:
         )
 
     def _finish(self, op, owner, token, *, result=None, code=None):
-        row = self._binding(op.request.account_uid, owner)
-        if row["active"] != op.operation_uid or row["token"] != token:
-            raise Busy(op.operation_uid)
+        # Test ownership, revocation and the exact claim in the committing update.
+        # Recovery rotates the opaque lease token. A stale writer changes zero rows,
+        # aborting the operation update in the same guarded transaction.
         terminal = _terminal(op, result, code)
         pending = op.operation_uid if code == "publication_unresolved" else None
         _write(
-            _advance(row, token=None, expires=0, active=pending),
+            (
+                bindings.update()
+                .where(
+                    bindings.c.uid == op.request.account_uid,
+                    bindings.c.owner == _actor(owner),
+                    bindings.c.revoked.is_(False),
+                    bindings.c.active == op.operation_uid,
+                    bindings.c.token == token,
+                )
+                .values(
+                    generation=bindings.c.generation + 1, token=None, expires=0, active=pending
+                ),
+                1,
+            ),
             (
                 operations.update()
                 .filter_by(uid=op.operation_uid, owner=_actor(owner))
