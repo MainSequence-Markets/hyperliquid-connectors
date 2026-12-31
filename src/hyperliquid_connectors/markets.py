@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from threading import Lock
+from threading import RLock
 from typing import Literal
 from uuid import UUID
 
@@ -26,7 +26,7 @@ from . import holdings
 from .binding import PREFIX, Wallet
 from .catalog import asset_key, catalog, resolve_oracles
 
-_registration_lock = Lock()
+_registration_lock = RLock()
 
 
 class Contract(BaseModel, extra="forbid", frozen=True):
@@ -79,25 +79,47 @@ def _account_key(address: str) -> str:
 
 
 class MarketsPublisher:
-    def __init__(self, config: Config, transactions: MarketsTransactions):
-        self.config = config
+    def __init__(self, config: Config | None, transactions: MarketsTransactions):
+        self._config = self._checked(config) if config is not None else None
         self.transactions = transactions
 
-    @classmethod
-    def from_config(cls, config: dict):
-        cfg = Config.model_validate(config)
+    @staticmethod
+    def _checked(cfg: Config) -> Config:
         if cfg.margin_asset_uid != cfg.settlement_asset_uid:
             raise ValueError("Original perpetuals require a single USDC collateral asset")
         if len({c.native_id for c in cfg.contracts.values()}) != len(cfg.contracts):
             raise ValueError("Duplicate native asset ID")
         if any(not name or ":" in name or name.strip() != name for name in cfg.contracts):
             raise ValueError("Invalid original perpetual name")
+        return cfg
+
+    @property
+    def config(self) -> Config:
+        # Keep startup independent of request-scoped Markets access. Never cache failure.
+        if self._config is None:
+            from .discovery import registered
+
+            with _registration_lock:
+                if self._config is None:
+                    self._config = self._checked(registered())
+        return self._config
+
+    @staticmethod
+    def transactions_for_environment():
         with _registration_lock:
             backend = active_remote_backend()
             if backend is None:
                 backend = LazyRemoteBackend()
                 use_remote_backend(backend)
-        return cls(cfg, MarketsTransactions(lambda: backend.client))
+        return MarketsTransactions(lambda: backend.client)
+
+    @classmethod
+    def from_registry(cls):
+        return cls(None, cls.transactions_for_environment())
+
+    @classmethod
+    def from_config(cls, config: dict):
+        return cls(Config.model_validate(config), cls.transactions_for_environment())
 
     def verify_account(self, uid: str, address: str) -> Account:
         key = _account_key(address)

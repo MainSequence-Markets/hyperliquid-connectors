@@ -24,8 +24,7 @@ Sync never opens the trading credential. A missing, conflicting or delisted
 open contract blocks publication of the whole snapshot. Resolve the cause and
 recover the saved operation for a publication error.
 
-Mainnet contracts keep `HYPERLIQUID:PERP:<coin>`. The original ETH pin in
-production.json protects the existing UID and imposes no listing restriction.
+Mainnet contracts keep `HYPERLIQUID:PERP:<coin>`. Discovery resolves existing mainnet identities from Markets, including the original ETH contract.
 New paper snapshots use `HYPERLIQUID:PERP:TESTNET:<coin>` and testnet oracle
 references because native IDs and lot sizes can differ. The paper portfolio
 uses the verified USD quote and USDC settlement terms. Historical snapshots
@@ -44,10 +43,47 @@ Revision hl0002 adds a separate sealed credential table. Roll back via a reviewe
 revision that preserves the tables, workflow keys and private history.
 Do not downgrade hosted tables from a workstation.
 
-Use `src/hyperliquid_connectors/production.json` only with its verified
-Environment and branch. The operator's `plan` and `register --approved-plan`
-commands remain available for explicit mainnet pins. Normal sync needs neither.
-Verify collateral, oracle, calendar, ordered universe ID and precision.
+### Install or relocate
+
+The workflow selects the Production role in each organization. The API and Jobs
+require the SDK's verified runtime identity. No branch or Environment UUID goes in
+source. Grant the named MetaTables and Markets dependencies and provision the
+Environment's own `HYPERLIQUID_CONNECTORS_DATA_KEY` through the platform before
+deploying. Preserve the existing key on upgrade. Never copy secrets from another
+Environment or place them in a workflow.
+
+The registry uses the active Markets backend. It requires the venue-specific
+`HYPERLIQUID:USDC` collateral asset, a stored calendar sourced from 24/7 and the Markets types for derivatives and
+crypto indices. An empty inventory uses CRYPTO_24_7 by default. Set
+HYPERLIQUID_CALENDAR_IDENTIFIER to select another exact calendar identifier.
+Normal sync resolves or creates required oracles and contracts on demand.
+The optional mainnet operator flow below uses pre-existing oracle references
+to review a batch before registration.
+
+```sh
+hyperliquid-connectors plan --calendar CRYPTO_24_7 --index-pattern 'HYPERLIQUID:ORACLE:{coin}' --symbol BTC --symbol ETH > plan.local.json
+# Review the complete plan, including every dependency and native ordinal.
+hyperliquid-connectors register --calendar CRYPTO_24_7 --index-pattern 'HYPERLIQUID:ORACLE:{coin}' --symbol BTC --symbol ETH --approved-plan plan.local.json
+```
+
+Omit repeated `--symbol` flags to plan all active original perpetuals. A missing
+index blocks the plan. The operator re-reads the ordered catalog before writing
+and verifies stored terms afterward. Preserve existing contracts. Roll the API
+after adding instruments to reload the registry. Testnet watch accounts use network-specific contracts. Startup and catalog reads never create assets. The standalone operator
+still accepts its prior `HYPERLIQUID_MARKETS_CONFIG` file without discovery flags.
+
+For a **new** installation set `cors_allowed_origins: []` until the platform
+returns the site's public URL. Use its exact HTTPS origin. The shared
+`python -m ms_markets_connectors.cli.deployment` workflow renderer supports
+`--portable` and `--site-origin`. For **existing** releases the checked-in
+omission preserves the stored policy on reconciliation. Verify the exact
+origin, reader grants, workload identity, existing account UIDs and positions
+before promotion. Keep the workflow path, keys, namespace and previous image.
+
+CI runs the installed wheel from outside the checkout. The tests use isolated
+storage, synthetic identities and simulated service responses. They do not
+provide live workload authentication evidence.
+
 The shared explorer models and set-aware holdings functions come from
 the pinned `ms-markets-connectors==0.1.5.dev12` PyPI build of commit
 `a8dcb1f`. Install from `requirements.txt` to reproduce the deployed version.

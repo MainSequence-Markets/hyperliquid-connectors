@@ -88,4 +88,4 @@ ignore = ["E203", "E501"]
 known-first-party = ["api", "hyperliquid_connectors"]
 
 [tool.setuptools.package-data]
-hyperliquid_connectors = ["production.json", "migrations/script.py.mako"]
+hyperliquid_connectors = ["migrations/script.py.mako"]

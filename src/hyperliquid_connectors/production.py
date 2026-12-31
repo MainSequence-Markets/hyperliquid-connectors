@@ -1,23 +1,16 @@
-"""Select the verified Production environment and instrument configuration."""
+"""Hosted entry points. The workflow selects Production and the SDK verifies the target."""
 
-import json
 import os
-from pathlib import Path
 
-from mainsequence.code_repository_context import (
-    resolve_code_repository_branch_uid,
-    resolve_organization_environment_uid,
-)
+from mainsequence.code_repository_context import require_code_repository_branch_context
 
 
 def require_production():
-    if (
-        resolve_organization_environment_uid("Hyperliquid")
-        != "18595d12-f92a-4960-84cd-0c6798a1ad25"
-        or resolve_code_repository_branch_uid("Hyperliquid")
-        != "43412fc5-a14b-4754-94c5-3e66381d5c12"
-    ):
-        raise RuntimeError("Unexpected Hyperliquid deployment context")
+    # The SDK compares both the Environment and branch with the exchanged workload
+    # identity. A signed-in local Git checkout alone cannot run these entry points.
+    scope = require_code_repository_branch_context("Hyperliquid")
+    if not scope.is_authenticated_runtime or not scope.organization_environment_uid:
+        raise RuntimeError("Hyperliquid requires an authenticated workload Environment")
 
 
 def production_publisher():
@@ -35,6 +28,4 @@ def production_publisher():
         )
     ):
         raise RuntimeError("Markets endpoint overrides are disabled")
-    return MarketsPublisher.from_config(
-        json.loads(Path(__file__).with_name("production.json").read_text())
-    )
+    return MarketsPublisher.from_registry()
