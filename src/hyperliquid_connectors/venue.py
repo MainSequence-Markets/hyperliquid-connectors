@@ -93,6 +93,7 @@ class _Agent(BaseModel):
 
 
 class _Meta(BaseModel):
+    collateralToken: Literal[0] = 0
     universe: list[_Asset] = Field(min_length=1)
 
 
@@ -109,9 +110,12 @@ class _Holding(BaseModel):
     position: _Position
 
 
-class _State(BaseModel):
-    time: int = Field(gt=0, le=253402300799999)
+class _Review(BaseModel):
     marginSummary: _Margin
+
+
+class _State(_Review):
+    time: int = Field(gt=0, le=253402300799999)
     assetPositions: list[_Holding]
 
 
@@ -230,22 +234,26 @@ class InfoReader:
             headers={"Accept-Encoding": "identity"},
         )
 
-    def universe(self) -> list[dict]:
-        with self._client() as client:
+    def universe(self, *, network="mainnet") -> list[dict]:
+        with self._client(network) as client:
             return [
                 asset.model_dump() for asset in _catalog(client, time.monotonic() + 15).values()
             ]
 
     def review(self, address: str, *, network="mainnet") -> dict:
-        """Registration checks positions and equity without collecting trade history."""
-        return self._read(address, since_ms=None, include_fills=False, network=network)
+        """Read the equity summary without requiring catalog or position coverage."""
+        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+            raise ValueError("Invalid address")
+        with self._client(network) as client:
+            state = _fetch(
+                client,
+                time.monotonic() + 15,
+                {"type": "clearinghouseState", "user": address.lower()},
+                TypeAdapter(_Review),
+            )
+        return {"address": address.lower(), "equity": state.marginSummary.accountValue}
 
     def read(self, address: str, *, since_ms: int | None = None, network="mainnet") -> dict:
-        return self._read(address, since_ms=since_ms, include_fills=True, network=network)
-
-    def _read(
-        self, address: str, *, since_ms: int | None, include_fills: bool, network: str
-    ) -> dict:
         if not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
             raise ValueError("Invalid address")
         if since_ms is not None and (type(since_ms) is not int or since_ms < 0):
@@ -270,13 +278,11 @@ class InfoReader:
                 if pos.coin in positions:
                     raise VenueError("Duplicate position")
                 positions[pos.coin] = pos.szi
-            if include_fills:
-                fills, coverage = _history(client, deadline, address, start, state.time, assets)
-            else:
-                fills, coverage = [], "not requested"
+            fills, coverage = _history(client, deadline, address, start, state.time, assets)
         _remaining(deadline)
         return {
             "address": address,
+            "network": network,
             "time_ms": state.time,
             "equity": state.marginSummary.accountValue,
             "universe": [asset.model_dump() for asset in assets.values()],

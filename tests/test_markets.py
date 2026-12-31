@@ -86,11 +86,20 @@ class Double:
                 return self.calendar
             case "asset", "get_by_uid":
                 return self.collateral
+            case "index", "get_many_by_unique_identifier":
+                return {
+                    i["unique_identifier"]: i
+                    for i in self.indices
+                    if i["unique_identifier"] in args["unique_identifiers"]
+                }
+            case "index", "create":
+                row = dict(uid=str(uuid4()), **args)
+                self.indices.append(row)
+                return row
             case "index", "filter_by_uids":
-                return self.indices
+                return [i for i in self.indices if i["uid"] in args["uids"]]
             case "asset", "get_many_by_unique_identifier":
-                assert args["unique_identifiers"] == [KEY]
-                return self.assets
+                return {k: self.assets[k] for k in args["unique_identifiers"] if k in self.assets}
             case "asset", "get_by_unique_identifier":
                 return self.assets.get(args["unique_identifier"])
             case "future", "upsert":
@@ -99,10 +108,20 @@ class Double:
                 self.futures.append(dict(asset_uid=uid, **args["payload"]))
                 self.assets[KEY] = dict(uid=uid, unique_identifier=KEY, asset_type="future")
                 return self.futures[0]
+            case "future", "upsert_many":
+                new = []
+                for payload in args["payloads"]:
+                    uid = str(uuid4())
+                    key = payload["unique_identifier"]
+                    assert key not in self.assets
+                    self.assets[key] = dict(uid=uid, unique_identifier=key, asset_type="future")
+                    new.append(dict(asset_uid=uid, **payload))
+                self.futures.extend(new)
+                return new
             case "future", "filter":
-                return self.futures
+                return [f for f in self.futures if f["asset_uid"] in args["asset_uids"]]
             case "asset-calendar", "calendars_of":
-                return {KEY: self.calendar}
+                return {key: self.calendar for key in self.assets}
             case "account-holdings", "get":
                 assert args["account_uid"] == self.account["uid"]
                 assert args["include_asset_detail"]
@@ -134,7 +153,9 @@ class Double:
         self.header = self.headers[at] = dict(
             uid=uid, account_uid=self.account["uid"], time_index=at
         )
-        uids = {KEY: self.assets[KEY]["uid"]}
+        uids = {
+            p.asset_identifier: self.assets[p.asset_identifier]["uid"] for p in request.positions
+        }
         self.snapshots[at] = dict(
             holdings_set_uid=uid,
             holdings_date=at,
@@ -262,3 +283,47 @@ def test_lost_flat_receipt_and_reopen(api, bound):
     assert str(read_snapshot(uid).holdings_set_uid) == reopened != flat
     assert read_snapshot(uid, at).holdings == []
     assert len(api.headers) == 2 and len(api.requests) == 1
+
+
+def test_new_market_batch_reuse_and_conflict(api, bound):
+    service, uid = bound
+    universe = [
+        *UNIVERSE,
+        {"name": "BTC", "szDecimals": 5},
+        {"name": "kSMALL", "szDecimals": 1},
+        {"name": "UNHELD", "szDecimals": 2},
+    ]
+    book = dict(
+        SNAPSHOT, universe=universe, positions={"ETH": "-0.1", "BTC": "0.12345", "kSMALL": "10.1"}
+    )
+    with pytest.raises(ValueError):
+        service.publish(uid, dict(book, positions={**book["positions"], "OLD": "3"}))
+    assert len(api.futures) == len(api.indices) == 1 and not api.requests
+    first = service.publish(uid, book)
+    assert len(api.futures) == len(api.indices) == 3
+    assert {r["metadata"]["coin"]: r["metadata"]["native_id"] for r in api.futures} == {
+        "BTC": 2,
+        "ETH": 1,
+        "kSMALL": 3,
+    }
+    assert sorted(p.direction for p in api.requests[0].positions) == [-1, 1, 1]
+    reopened = MarketsPublisher.from_config(service.config.model_dump(mode="json"))
+    assert reopened.publish(uid, book) == first
+    api.futures[1]["metadata"]["native_id"] = 9
+    with pytest.raises(ValueError):
+        reopened.publish(uid, dict(book, time_ms=book["time_ms"] + 1))
+    assert len(api.requests) == 1 and len(api.futures) == 3
+
+
+def test_empty_catalog_all_active_contracts(api):
+    config = dict(api.config, contracts={})
+    api.indices.clear()
+    service = MarketsPublisher.from_config(config)
+    uid = service.provision_account(ADDRESS, "Empty inventory")
+    names = [f"SYM{i}" for i in range(90)]
+    universe = [{"name": coin, "szDecimals": 2} for coin in names]
+    service.publish(
+        uid, dict(SNAPSHOT, universe=universe, positions={coin: "1.01" for coin in names})
+    )
+    assert len(api.futures) == len(api.indices) == len(api.requests[0].positions) == 90
+    assert len({r["asset_uid"] for r in api.futures}) == 90

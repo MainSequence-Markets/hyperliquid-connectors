@@ -186,17 +186,16 @@ class Accounts:
         report = self.runtime.reader.review(request.address, network=request.network)
         if report["address"] != request.address:
             raise ValueError("Unexpected address")
-        unresolved = self.runtime.markets.unresolved(dict(report, address=address))
         return RegistrationReview(
             **identity,
             equity=report["equity"],
-            unresolved_symbols=unresolved,
-            allowed=not unresolved,
+            unresolved_symbols=[],
+            allowed=True,
             would_write_holdings=0,
         )
 
     def register(self, request: Registration):
-        # Repeat policy and market checks, even for direct callers skipping preflight.
+        # Repeat identity and venue checks. Registration never publishes holdings.
         review = self.review(request)
         if not review.allowed or review.unresolved_symbols:
             raise Blocked

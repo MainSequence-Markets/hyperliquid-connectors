@@ -1,8 +1,4 @@
-"""Markets API boundary for Hyperliquid mainnet original perpetuals.
-
-An operator provisions accounts and approves a frozen instrument plan. Workers
-only publish positions against verified, UID-pinned contracts.
-"""
+"""Verify original perpetuals on both networks and publish complete Markets snapshots."""
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -11,6 +7,7 @@ from typing import Literal
 from uuid import UUID
 
 from ms_markets_connectors.services import markets
+from ms_markets_connectors.services.instrument_sync import ensure_catalog_rows, held_perpetuals
 from ms_markets_connectors.services.transactions import MarketsTransactions
 from msm.api.accounts import (
     Account,
@@ -27,6 +24,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 from . import holdings
 from .binding import PREFIX, Wallet
+from .catalog import asset_key, catalog, resolve_oracles
 
 _registration_lock = Lock()
 
@@ -44,12 +42,15 @@ class Config(BaseModel, extra="forbid", frozen=True):
     settlement_asset_uid: UUID
     collateral_identifier: str = Field(default="USDC", min_length=1)
     quote_unit: Literal["USD"]
-    contracts: dict[str, Contract] = Field(min_length=1)
+    # Optional mainnet identity pins for previously provisioned contracts.
+    contracts: dict[str, Contract] = Field(default_factory=dict)
 
-    def terms(self, coin: str) -> FutureUpsert:
-        c = self.contracts[coin]
+    def terms(
+        self, coin: str, *, contract: Contract | None = None, network="mainnet"
+    ) -> FutureUpsert:
+        c = contract or self.contracts[coin]
         return FutureUpsert(
-            unique_identifier=PREFIX + coin,
+            unique_identifier=asset_key(network, coin),
             calendar_uid=self.calendar_uid,
             kind="PERPETUAL",
             underlying_index_uid=c.underlying_index_uid,
@@ -63,7 +64,7 @@ class Config(BaseModel, extra="forbid", frozen=True):
             expires_at=None,
             settles_at=None,
             metadata={
-                "network": "mainnet",
+                "network": network,
                 "dex": "",
                 "coin": coin,
                 "native_id": c.native_id,
@@ -124,13 +125,11 @@ class MarketsPublisher:
             )
         return str(self.verify_account(str(row.uid), address).uid)
 
-    def _inspect(
-        self, contracts: dict[str, Contract], universe: list | None, *, paper=False
-    ) -> dict:
+    def _dependencies_ok(self):
         cfg = self.config
         calendar = Calendar.get_by_uid(cfg.calendar_uid)
         collateral = Asset.get_by_uid(cfg.margin_asset_uid)
-        dependencies_ok = (
+        return (
             calendar
             and calendar.uid == cfg.calendar_uid
             and calendar.source_identifier == "24/7"
@@ -139,13 +138,24 @@ class MarketsPublisher:
             and collateral.unique_identifier == cfg.collateral_identifier
             and collateral.asset_type in {"currency", "crypto"}
         )
+
+    def _inspect(
+        self,
+        contracts: dict[str, Contract],
+        universe: list | None,
+        *,
+        network="mainnet",
+        legacy_paper=False,
+    ) -> dict:
+        cfg = self.config
+        dependencies_ok = self._dependencies_ok()
         indices = {
             row.uid: row
             for row in markets.read_in_batches(
                 Index.filter_by_uids, (c.underlying_index_uid for c in contracts.values())
             )
         }
-        assets = markets.assets_by_identifier(PREFIX + coin for coin in contracts)
+        assets = markets.assets_by_identifier(asset_key(network, coin) for coin in contracts)
         futures = {
             row.uid: row
             for row in markets.read_in_batches(
@@ -160,7 +170,7 @@ class MarketsPublisher:
             raise ValueError("Duplicate native symbol")
         result = {}
         for coin, contract in contracts.items():
-            terms = cfg.terms(coin)
+            terms = cfg.terms(coin, contract=contract, network=network)
             key = terms.unique_identifier
             index = indices.get(contract.underlying_index_uid)
             asset = assets.get(key)
@@ -171,8 +181,8 @@ class MarketsPublisher:
                 if universe is None
                 else (universe[contract.native_id] if contract.native_id < len(universe) else {})
             )
-            # Paper accounts share verified instrument terms, never native market indexes.
-            if paper and universe is not None:
+            # A pre-upgrade paper operation may already have published against mainnet terms.
+            if legacy_paper and universe is not None:
                 native = next((row for row in universe if row["name"] == coin), {})
             if native is not None and (
                 native.get("name") != coin or native.get("szDecimals") != contract.sz_decimals
@@ -190,6 +200,7 @@ class MarketsPublisher:
                 asset.asset_type != "future"
                 or future is None
                 or future.asset_uid != uid
+                or future.unique_identifier != key
                 or not links.get(key)
                 or links[key].uid != cfg.calendar_uid
                 or any(
@@ -207,12 +218,12 @@ class MarketsPublisher:
                 "asset_uid": str(uid) if uid else None,
                 "terms": terms.model_dump(mode="json"),
                 "underlying": index.unique_identifier if index else None,
-                "collateral": collateral.unique_identifier if collateral else None,
+                "collateral": cfg.collateral_identifier if dependencies_ok else None,
             }
         return result
 
     def plan(self, universe: list) -> dict:
-        """Read-only plan for the configured subset of the full ordered universe."""
+        """Optional operator plan for explicit mainnet pins. Sync discovers all symbols."""
         return self._inspect(self.config.contracts, universe)
 
     def register(self, universe: list, approved: dict) -> dict:
@@ -237,54 +248,93 @@ class MarketsPublisher:
                 raise ValueError("Contract readback mismatch")
             return config
 
-    def _require_registered(self, contracts, universe, *, paper=False):
-        if any(c.asset_uid is None for c in contracts.values()) or any(
-            row["status"] != "unchanged"
-            for row in self._inspect(contracts, universe, paper=paper).values()
-        ):
-            raise ValueError("Unregistered or incompatible contract")
-
-    def unresolved(self, report: dict) -> list[str]:
-        required = {coin for coin, size in report["positions"].items() if Decimal(size)}
-        known = {
-            coin: self.config.contracts[coin] for coin in required if coin in self.config.contracts
-        }
-        if known:
-            self._require_registered(
-                known, report["universe"], paper=Wallet.parse(report["address"]).paper
-            )
-        return sorted(required - known.keys())
-
     def ready(self) -> bool:
-        self._require_registered(self.config.contracts, None)
+        # An empty instrument inventory is a supported startup state.
+        if not self._dependencies_ok():
+            raise ValueError("Invalid calendar or collateral")
         return True
+
+    def _ensure(self, required, universe, network, *, legacy_paper=False):
+        """Resolve every held contract under the same policy, including cold starts."""
+        pins = self.config.contracts if network == "mainnet" else {}
+        for coin, native in required.items():
+            pin = pins.get(coin)
+            if pin and (
+                pin.sz_decimals != native.size_decimals
+                or (not legacy_paper and pin.native_id != native.native_id)
+            ):
+                raise ValueError("Pinned contract conflicts with native identity")
+        with _registration_lock:
+            self.ready()
+            dynamic = [coin for coin in required if coin not in pins]
+            oracles = resolve_oracles(network, dynamic)
+            contracts = {
+                coin: pins[coin]
+                if coin in pins
+                else Contract(
+                    native_id=entry.native_id,
+                    sz_decimals=entry.size_decimals,
+                    underlying_index_uid=oracles[coin],
+                )
+                for coin, entry in required.items()
+            }
+            terms = {
+                asset_key(network, coin): self.config.terms(coin, contract=c, network=network)
+                for coin, c in contracts.items()
+            }
+
+            def read_verified(keys):
+                rows = self._inspect(
+                    contracts, universe, network=network, legacy_paper=legacy_paper
+                )
+                result = {}
+                for coin, row in rows.items():
+                    if row["status"] == "new":
+                        continue
+                    if row["status"] != "unchanged":
+                        raise ValueError("Incompatible Markets contract")
+                    result[asset_key(network, coin)] = UUID(row["asset_uid"])
+                return result
+
+            def create_missing(keys):
+                # Another worker can win creation. Reconcile via verified readback.
+                if markets.assets_by_identifier(keys):
+                    raise ValueError("Asset appeared during registration")
+                rows = markets.read_in_batches(
+                    lambda batch: Future.upsert_many([terms[key] for key in batch]), keys
+                )
+                return {row.unique_identifier: row.asset_uid for row in rows}
+
+            return ensure_catalog_rows(
+                terms, read_verified=read_verified, create_missing=create_missing
+            )
 
     def publish(self, account_uid: str, snapshot: dict) -> str:
         account = self.verify_account(account_uid, snapshot["address"])
         at = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=snapshot["time_ms"])
+        bound_network = "testnet" if account.is_paper else "mainnet"
+        if snapshot.get("network", bound_network) != bound_network:
+            raise ValueError("Snapshot network mismatch")
+        legacy_paper = account.is_paper and "network" not in snapshot
+        network = "mainnet" if legacy_paper else bound_network
+        required = held_perpetuals(catalog(snapshot["universe"]), snapshot["positions"])
         positions = []
-        contracts = {}
         for coin, raw in sorted(snapshot["positions"].items()):
             size = Decimal(raw)
             if not size.is_finite() or Decimal(str(float(size))) != size:
                 raise ValueError("Quantity cannot round-trip through Markets storage")
             if not size:
                 continue
-            contract = self.config.contracts.get(coin)
-            if contract is None or size != size.quantize(Decimal(1).scaleb(-contract.sz_decimals)):
-                raise ValueError("Unapproved symbol or invalid size increment")
-            contracts[coin] = contract
             positions.append(
                 AccountRegistrationPosition(
-                    asset_identifier=PREFIX + coin,
+                    asset_identifier=asset_key(network, coin),
                     quantity=size.copy_abs(),
                     direction=-1 if size < 0 else 1,
                 )
             )
         if not positions:
             return str(holdings.publish_flat(account.uid, at))
-        self._require_registered(contracts, snapshot["universe"], paper=account.is_paper)
-        uids = {PREFIX + coin: c.asset_uid for coin, c in contracts.items()}
+        uids = self._ensure(required, snapshot["universe"], network, legacy_paper=legacy_paper)
         expected = {
             p.asset_identifier: (uids[p.asset_identifier], p.quantity, p.direction)
             for p in positions

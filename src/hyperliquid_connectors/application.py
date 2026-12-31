@@ -32,6 +32,7 @@ from ms_markets_connectors.services.ownership import AccountOwner
 
 from .account_routes import account_router
 from .binding import Wallet
+from .catalog import Network, Universe, listings
 from .credentials import production_cipher
 from .hosted import HostedLedger
 from .ledger import Busy, Ledger
@@ -116,6 +117,17 @@ def create_app(runtime: Runtime | None = None):
             content={"detail": {"code": "invalid_request", "message": "Invalid request."}},
         )
 
+    @app.get("/v1/assets/perpetuals", tags=["Assets"])
+    def perpetuals(network: Network, active_only: bool = True) -> Universe:
+        owner()
+        try:
+            return listings(
+                network, app.state.runtime.reader.universe(network=network), active_only
+            )
+        except Exception as exc:
+            logger.error("Perpetuals unavailable (%s)", type(exc).__name__)
+            raise dependency_unavailable() from None
+
     @app.get("/v1/project-state/configuration")
     def configuration() -> ConnectorConfiguration:
         actor = owner()
@@ -140,7 +152,11 @@ def create_app(runtime: Runtime | None = None):
             key="accounts",
             name="Accounts",
             purpose="Read original Hyperliquid perpetuals and publish verified holdings",
-            contents=["holdings", "recent fill coverage"],
+            contents=[
+                "original perpetuals on mainnet and testnet",
+                "holdings",
+                "recent fill coverage",
+            ],
             actions=["list", "detail", "sync", "recover"] + (["register"] if register else []),
             surfaces=["api"],
             availability="partial",

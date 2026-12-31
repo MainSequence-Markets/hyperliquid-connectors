@@ -25,6 +25,13 @@ def execute(args):
         )
         return {"revoked": True}
 
+    if args.command == "universe":
+        from .catalog import listings
+
+        return listings(
+            args.network, InfoReader().universe(network=args.network), not args.include_delisted
+        ).model_dump()
+
     markets = publisher()
     if args.command == "plan":
         return markets.plan(InfoReader().universe())
@@ -55,7 +62,12 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("migrate", help="Apply private database migrations")
     commands.add_parser("check", help="Verify schema and registered dependencies")
-    commands.add_parser("plan", help="Print a read-only instrument registration plan")
+    universe = commands.add_parser("universe", help="List the complete original perpetuals catalog")
+    universe.add_argument("--network", choices=("mainnet", "testnet"), required=True)
+    universe.add_argument("--include-delisted", action="store_true")
+    commands.add_parser(
+        "plan", help="Print a read-only registration plan for configured mainnet pins"
+    )
     register = commands.add_parser(
         "register", help="Apply a reviewed plan and print verified config"
     )

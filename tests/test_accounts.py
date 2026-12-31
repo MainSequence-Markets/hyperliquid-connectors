@@ -132,14 +132,44 @@ def test_bad_input(fresh, live_components, changes):
     assert not live_components.calls
 
 
-def test_blockers_checked_on_create(fresh, live_components, api):
+def test_registration_independent_of_asset_inventory(fresh, live_components, api):
     with client(create_app(fresh)) as session:
-        assert session.post(PLAN, json=BODY).json()["allowed"]
-        # The approved instruments can change between review and confirmation.
         fresh.markets.config.contracts.clear()
-        assert session.post(PLAN, json=BODY).json()["unresolved_symbols"] == ["ETH"]
-        assert session.post(ROOT, json=BODY).status_code == 409
-        assert api.account is None
+        api.indices.clear()
+        api.assets.clear()
+        api.futures.clear()
+        live_components.state["assetPositions"] = [
+            {"position": {"coin": "NOT_REGISTERED", "szi": "3"}}
+        ]
+        plan = session.post(PLAN, json=BODY).json()
+        assert (
+            plan["allowed"] and not plan["unresolved_symbols"] and plan["would_write_holdings"] == 0
+        )
+        row = session.post(ROOT, json=BODY)
+        assert row.status_code == 201
+        assert live_components.calls == ["clearinghouseState"] * 2
+        assert not api.indices and not api.futures and not api.requests
+        op = session.post(ROOT + "/" + row.json()["account_uid"] + "/actions/sync").json()
+        assert op["status"] == "failed" and not api.requests
+
+
+def test_read_only_universe_includes_unregistered_symbols(fresh, live_components):
+    path = "/v1/assets/perpetuals"
+    app = create_app(fresh)
+    with client(app) as session:
+        assert TestClient(app).get(path + "?network=mainnet").status_code == 401
+        assert session.get(path + "?network=other").status_code == 422
+        rows = session.get(path + "?network=testnet").json()["items"]
+        assert rows == [
+            dict(
+                symbol="ETH",
+                native_id=1,
+                size_decimals=4,
+                delisted=False,
+                asset_identifier="HYPERLIQUID:PERP:TESTNET:ETH",
+            )
+        ]
+        assert len(session.get(path + "?network=mainnet&active_only=false").json()["items"]) == 2
 
 
 def test_legacy_registration_uses_existing_mainnet_identity(live_components):

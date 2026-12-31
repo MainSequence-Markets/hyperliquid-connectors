@@ -102,6 +102,7 @@ def test_release_round_trip(live_components, api):
         app,
         additional={
             ("GET", READY),
+            ("GET", "/v1/assets/perpetuals"),
             ("GET", "/v1/project-state/configuration"),
             ("POST", "/v1/accounts/{account_uid}/actions/enroll-api-wallet"),
             ("POST", "/v1/accounts/{account_uid}/actions/remove-keys"),

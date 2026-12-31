@@ -5,9 +5,31 @@ for original perpetuals on mainnet and testnet. Signed-in users can watch
 any public account without prior approval. The optional named API wallet is
 sealed separately. There are no signing or order routes. The API records
 private bindings, sync operations and fill evidence
-through MetaTables and publishes snapshots through Markets. The initial
-Production configuration covers ETH perpetuals. Unknown contracts refuse a
-capture before publication.
+through MetaTables and publishes snapshots through Markets. Wallet registration
+reads equity and creates an account without writing holdings or instruments.
+
+## Instrument discovery and automatic registration
+
+`GET /v1/assets/perpetuals?network=mainnet` returns the live active original
+perpetuals. Use `network=testnet` for the paper venue and `active_only=false`
+to include delisted rows. The list preserves native ordinals before filtering.
+HIP-3 builder markets and spot are separate markets outside this connector.
+
+Sync freezes the network, full ordered venue catalog and positions together.
+It validates all nonzero positions, then resolves the underlying oracle
+references and perpetual contracts needed by that observation. Missing rows
+are created through Markets and verified by UID, economic terms and calendar
+before the complete holdings set is published. A flat capture creates no assets.
+Sync never opens the trading credential. A missing, conflicting or delisted
+open contract blocks publication of the whole snapshot. Resolve the cause and
+recover the saved operation for a publication error.
+
+Mainnet contracts keep `HYPERLIQUID:PERP:<coin>`. The original ETH pin in
+production.json protects the existing UID and imposes no listing restriction.
+New paper snapshots use `HYPERLIQUID:PERP:TESTNET:<coin>` and testnet oracle
+references because native IDs and lot sizes can differ. The paper portfolio
+uses the verified USD quote and USDC settlement terms. Historical snapshots
+retain the identifiers they were published with.
 
 ## Deployment
 
@@ -23,12 +45,12 @@ revision that preserves the tables, workflow keys and private history.
 Do not downgrade hosted tables from a workstation.
 
 Use `src/hyperliquid_connectors/production.json` only with its verified
-Environment and branch. Use the operator's `plan` and `register --approved-plan`
-commands with `HYPERLIQUID_MARKETS_CONFIG` when adding approved contracts.
+Environment and branch. The operator's `plan` and `register --approved-plan`
+commands remain available for explicit mainnet pins. Normal sync needs neither.
 Verify collateral, oracle, calendar, ordered universe ID and precision.
 The shared explorer models and set-aware holdings functions come from
-the pinned `ms-markets-connectors==0.1.5.dev10` PyPI build of commit
-`c69ffe1`. Install from `requirements.txt` to reproduce the deployed version.
+the pinned `ms-markets-connectors==0.1.5.dev12` PyPI build of commit
+`a8dcb1f`. Install from `requirements.txt` to reproduce the deployed version.
 
 ## Enrollment and access
 
@@ -40,9 +62,7 @@ New watches use the existing unique address column as a locator of the form
 from market, network, owner and address. The locator is also the Markets
 identifier suffix. Only the public address goes to Info. A second owner gets
 a separate Markets UID, name, history, credential and revocation boundary.
-Testnet uses paper accounts and verified instrument terms matched by symbol
-and precision since native asset indexes differ. Unknown contracts block
-registration and capture. The signed requester determines access on every call.
+Testnet uses paper accounts. The signed requester determines access on every call.
 
 Use the Job with `revoke --account-uid <account UUID> --owner-uid <user UUID>`
 to revoke a binding and erase any enrolled credential. Never use the standalone
@@ -93,6 +113,7 @@ disposable PostgreSQL instance.
 
 | Authenticated route | Behavior |
 | --- | --- |
+| `GET /v1/assets/perpetuals` | Read a network’s original perpetual universe without registering assets. |
 | `GET /v1/project-state/configuration` | Read networks, enrollment availability and trading status. |
 | `POST /v1/accounts/{account_uid}/actions/enroll-api-wallet` | Store or replace a named API wallet after verification. |
 | `POST /v1/accounts/{account_uid}/actions/remove-keys` | Remove the stored credential. |
