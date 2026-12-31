@@ -333,3 +333,28 @@ def test_missing_configuration_fails_closed(monkeypatch):
     monkeypatch.delenv("HYPERLIQUID_DATABASE_URL", raising=False)
     with pytest.raises(RuntimeError, match="startup failed"), TestClient(application.app):
         pass
+
+
+def test_warm_sync_call_budget_and_safe_metrics(live_components):
+    env = live_components
+    app = env.server()
+    reports = []
+
+    @app.middleware("http")
+    async def observe(request, call_next):
+        response = await call_next(request)
+        reports.append(request.state.platform_log_fields["data"]["sync"])
+        return response
+
+    with client(app) as owner:
+        assert owner.post(env.sync).json()["status"] == "succeeded"
+        env.state["time"] += 1
+        env.fills.clear()
+        assert owner.post(env.sync).json()["status"] == "succeeded"
+    cold, warm = reports
+    assert cold["counts"]["instrument_misses"] == 1
+    assert warm["counts"]["instrument_hits"] == 1
+    assert warm["counts"]["markets"] == 6
+    assert warm["counts"]["venue"] == 3
+    assert {"instruments", "publication", "venue"} <= warm["durations_ms"].keys()
+    assert env.uid not in json.dumps(reports) and ADDRESS not in json.dumps(reports)
