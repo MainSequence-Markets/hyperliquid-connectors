@@ -134,7 +134,10 @@ class Double:
         self.header = self.headers[at] = dict(
             uid=uid, account_uid=self.account["uid"], time_index=at
         )
-        uids = {KEY: self.assets[KEY]["uid"]}
+        uids = {
+            p["asset_identifier"]: self.assets[p["asset_identifier"]]["uid"]
+            for p in data["positions"]
+        }
         self.snapshots[at] = dict(
             holdings_set_uid=uid,
             holdings_date=at,

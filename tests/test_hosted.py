@@ -115,7 +115,13 @@ def test_lost_receipt_and_fencing(live_store):
 
 
 def test_wrong_environment(monkeypatch):
-    monkeypatch.setattr(production, "resolve_organization_environment_uid", lambda *_: str(uuid4()))
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        production,
+        "require_code_repository_branch_context",
+        lambda *_: SimpleNamespace(is_authenticated_runtime=False),
+    )
     with pytest.raises(RuntimeError):
         production.production_publisher()
 

@@ -61,8 +61,7 @@ resources:
       concurrency_target: 2
       timeout_seconds: 300
       public_ingress: []
-      cors_allowed_origins:
-        - https://94466e28-cd62-4a94-b6f7-4cffa895fee8.site-dev-t-73bcdc5a.main-sequence.app
+      # Omission preserves an existing release policy. Set exact sites on new releases.
       mcp_enabled: false
       env_vars:
         - name: HYPERLIQUID_STORAGE

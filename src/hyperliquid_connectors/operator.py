@@ -8,6 +8,7 @@ from uuid import UUID
 from ms_markets_connectors.services.ownership import AccountOwner
 
 from .application import database, publisher
+from .discovery import DiscoveryError
 from .venue import InfoReader
 
 
@@ -25,12 +26,25 @@ def execute(args):
         )
         return {"revoked": True}
 
-    markets = publisher()
-    if args.command == "plan":
-        return markets.plan(InfoReader().universe())
-    if args.command == "register":
+    if args.command in {"plan", "register"}:
+        universe = InfoReader().universe()
+        if args.calendar or args.index_pattern or args.symbol:
+            from .discovery import proposed
+            from .markets import MarketsPublisher
+
+            if not args.calendar or not args.index_pattern:
+                raise ValueError("Both --calendar and --index-pattern are required")
+            tx = MarketsPublisher.transactions_for_environment()
+            cfg = proposed(universe, args.calendar, args.index_pattern, args.symbol)
+            markets = MarketsPublisher(cfg, tx)
+        else:
+            markets = publisher()
+        if args.command == "plan":
+            return markets.plan(universe)
         approved = json.loads(args.approved_plan.read_text())
-        return markets.register(InfoReader().universe(), approved)
+        return markets.register(universe, approved)
+
+    markets = publisher()
     if args.command == "check":
         if not database().ready() or not markets.ready():
             raise RuntimeError("Readiness failed")
@@ -55,10 +69,16 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("migrate", help="Apply private database migrations")
     commands.add_parser("check", help="Verify schema and registered dependencies")
-    commands.add_parser("plan", help="Print a read-only instrument registration plan")
+    plan = commands.add_parser("plan", help="Print a read-only instrument registration plan")
     register = commands.add_parser(
         "register", help="Apply a reviewed plan and print verified config"
     )
+    for action in (plan, register):
+        action.add_argument("--calendar", help="Markets 24/7 calendar identifier")
+        action.add_argument("--index-pattern", help="Markets index identifier containing {coin}")
+        action.add_argument(
+            "--symbol", action="append", default=[], help="Repeat to limit the plan"
+        )
     register.add_argument("--approved-plan", required=True, type=Path)
     enroll = commands.add_parser(
         "enroll", help="Bind an operator-approved address to a verified owner"
@@ -76,6 +96,8 @@ def main(argv=None):
         answer = execute(args)
         print(json.dumps(answer, indent=2, sort_keys=True))
     except Exception as exc:
+        if args.command == "plan" and isinstance(exc, DiscoveryError):
+            parser.exit(1, f"Planning failed. {exc}\n")
         parser.exit(
             1,
             f"{args.command} failed ({type(exc).__name__}). Check permissions and configuration.\n",
