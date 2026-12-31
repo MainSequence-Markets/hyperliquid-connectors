@@ -18,6 +18,7 @@ from hyperliquid_connectors.ledger import Busy
 from hyperliquid_connectors.migrations.versions.hyperliquid import (
     hl0001_create_hyperliquid_account_ledger as first,
 )
+from hyperliquid_connectors.migrations.versions.hyperliquid import hl0002_api_wallets as second
 
 OWNER = AccountOwner.main_sequence_user(str(uuid4()))
 OTHER = AccountOwner.main_sequence_user(str(uuid4()))
@@ -29,6 +30,7 @@ def empty_hosted_store(monkeypatch, tmp_path):
     engine = sa.create_engine(f"sqlite:///{tmp_path}/hosted.db")
     with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
         first.upgrade()
+        second.upgrade()
     for name in ("compile_sqlalchemy_statement", "compile_sqlalchemy_statements"):
         monkeypatch.setattr(
             hosted,

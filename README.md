@@ -1,9 +1,10 @@
 # Hyperliquid read-only perpetuals connector
 
 The service reads the [public Info endpoint](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)
-for the original mainnet perpetuals universe. It has no exchange signing keys
-or order routes. An operator provisions instruments and verifies account authority. Approved
-users can link a read-only account through the site. The API records private bindings, sync operations and fill evidence
+for original perpetuals on mainnet and testnet. Signed-in users can watch
+any public account without prior approval. The optional named API wallet is
+sealed separately. There are no signing or order routes. The API records
+private bindings, sync operations and fill evidence
 through MetaTables and publishes snapshots through Markets. The initial
 Production configuration covers ETH perpetuals. Unknown contracts refuse a
 capture before publication.
@@ -17,7 +18,7 @@ before rollout. The branch owns the `hyperliquid` namespace. Only the API
 and enrollment Job need access to Markets. The workflow enables no public
 ingress, execution, MCP tools or recurring Jobs.
 
-The migration adds three tables. Roll back via a reviewed compatible code
+Revision hl0002 adds a separate sealed credential table. Roll back via a reviewed compatible code
 revision that preserves the tables, workflow keys and private history.
 Do not downgrade hosted tables from a workstation.
 
@@ -26,19 +27,26 @@ Environment and branch. Use the operator's `plan` and `register --approved-plan`
 commands with `HYPERLIQUID_MARKETS_CONFIG` when adding approved contracts.
 Verify collateral, oracle, calendar, ordered universe ID and precision.
 The shared explorer models and set-aware holdings functions come from
-the pinned `ms-markets-connectors==0.1.4.dev8` PyPI build of commit
-`71dbf73`. Install from `requirements.txt` to reproduce the deployed version.
+the pinned `ms-markets-connectors==0.1.5.dev10` PyPI build of commit
+`c69ffe1`. Install from `requirements.txt` to reproduce the deployed version.
 
 ## Enrollment and access
 
-Restrict enrollment Job runner access to trusted operators. Verify authority
-over the address outside the service. Provision or identify the active
-non-paper Markets account named by the stable identifier
-`HYPERLIQUID:PERP:<lowercase address>`. Run `hyperliquid-enrollment` with
-`enroll --account-uid <account UUID> --owner-uid <user UUID>`. The Job obtains
-the public address from Markets. It refuses to reassign or reactivate a
-binding. Run it with `revoke` and the same arguments to revoke access.
-Do not use the standalone PostgreSQL operator to modify the hosted binding.
+Use the site for normal registration. The legacy enrollment Job is restricted
+to trusted operators. Existing mainnet accounts using
+`HYPERLIQUID:PERP:<lowercase address>` retain their identifiers and owner.
+New watches use the existing unique address column as a locator of the form
+`<network>:<scope>:<lowercase address>`. The scope is a stable UUID derived
+from market, network, owner and address. The locator is also the Markets
+identifier suffix. Only the public address goes to Info. A second owner gets
+a separate Markets UID, name, history, credential and revocation boundary.
+Testnet uses paper accounts and verified instrument terms matched by symbol
+and precision since native asset indexes differ. Unknown contracts block
+registration and capture. The signed requester determines access on every call.
+
+Use the Job with `revoke --account-uid <account UUID> --owner-uid <user UUID>`
+to revoke a binding and erase any enrolled credential. Never use the standalone
+PostgreSQL operator to modify the hosted binding.
 
 Call the release with the Main Sequence SDK. Caller identity comes from
 verified platform authentication. Sync and recovery are bodyless.
@@ -47,40 +55,32 @@ Markets. A successful HTTP status alone does not establish a successful sync.
 
 ### Site registration
 
-For self-service registration an operator first verifies authority over the
-mainnet account outside the connector. Set the **server-only** environment
-variable `HYPERLIQUID_REGISTRATION_APPROVALS` to a JSON list of grants. An example
-with synthetic values follows.
+Send the same public payload to preflight and create.
 
 ```json
-[{"owner_uid":"673ec18b-24d4-4a43-92ac-4a396aa46ae7","address":"0x1111111111111111111111111111111111111111"}]
+{"account_name":"ETH reader","network":"testnet","address":"0x1111111111111111111111111111111111111111"}
 ```
 
-Use a lowercase address and one verified owner UUID per address. The API reads
-this policy at startup. Invalid or duplicate grants fail startup. An empty or
-missing list disables registration while existing bindings remain usable. Use
-the operator Job to revoke a binding. Removing a grant alone only blocks new
-registration. Never put this policy, private keys or bearer tokens in a site build.
+Select mainnet or testnet. Use the actual account or subaccount address.
+Registration never accepts a private key. Use Sync to write the first snapshot.
 
-The authenticated site sends the same three fields for review and confirmation.
+### Optional API wallet
 
-```json
-{"account_name":"ETH reader","network":"mainnet","address":"0x1111111111111111111111111111111111111111"}
-```
+Only use a named delegated wallet that Hyperliquid already lists for this
+address on this network. Never enter an account private key or seed phrase.
+The owner-only enrollment action accepts address, network, api_wallet_address
+and api_wallet_private_key over the authenticated API. It validates the derived
+address and unexpired extraAgents entry before sealing the key using AES-256-GCM
+and the Production HYPERLIQUID_CONNECTORS_DATA_KEY Secret. Only the API needs
+value_reader. Provision 32 random bytes encoded as URL-safe base64 before
+deployment. Never replace the data key without a migration for stored envelopes.
 
-Review reads the public state without collecting fills or making writes. Check
-`allowed`, `blockers` and `unresolved_symbols`. Confirmation repeats the checks,
-provisions or verifies the canonical Markets account and saves the owner's
-binding. It cannot rename, reactivate or transfer an account. If the response is
-lost, inspect the account list and Markets record before resubmitting the same
-name and address. The same verified pair can complete an interrupted binding.
-Holdings are published only by a separate sync. Testnet addresses must never
-be enrolled as a substitute for mainnet authorization.
-
-The Production workflow admits the exact Hyperliquid Connectors site origin.
-The site resolves the `hyperliquid` FastAPI release at build time. Recheck the
-allowed origin if the static release is recreated. Browser access does not
-grant registration rights.
+Enrollment replaces a previous credential. Removal erases the stored envelope
+and leaves monitoring intact. Revoke the delegation separately on Hyperliquid.
+The public API wallet address records enrollment, not ongoing validity. No
+credential is opened for reads and this release cannot place orders. Any future
+execution path must independently check authorization, network, delegation,
+expiry and trading policy. Do not log request bodies or enable tracing of keys.
 
 ## Test locally
 
@@ -93,11 +93,14 @@ disposable PostgreSQL instance.
 
 | Authenticated route | Behavior |
 | --- | --- |
+| `GET /v1/project-state/configuration` | Read networks, enrollment availability and trading status. |
+| `POST /v1/accounts/{account_uid}/actions/enroll-api-wallet` | Store or replace a named API wallet after verification. |
+| `POST /v1/accounts/{account_uid}/actions/remove-keys` | Remove the stored credential. |
 | `GET /v1/project-state/capabilities` | Lists account features for the verified requester. |
 | `GET /v1/accounts` | Search, filter and page authorized bindings. |
 | `GET /v1/accounts/discovery` | Read the account collection contract. |
-| `POST /v1/accounts/registration/preflight` | Review an approved public address without writing. |
-| `POST /v1/accounts` | Register the reviewed mainnet account and return its public record. |
+| `POST /v1/accounts/registration/preflight` | Review a public address without writing. |
+| `POST /v1/accounts` | Register the reviewed account and return its public record. |
 | `GET /v1/accounts/{account_uid}` | Read the account and last confirmed publication. |
 | `GET /v1/accounts/{account_uid}/holdings/latest` | Read the latest set, including flat accounts. |
 | `GET /v1/accounts/{account_uid}/holdings` | Read rows from up to 100 recent nonempty snapshots. |

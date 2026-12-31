@@ -9,6 +9,7 @@ from pathlib import Path
 from time import monotonic
 from uuid import UUID
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -20,12 +21,18 @@ from ms_markets_connectors.contracts.account_sync import (
     OPERATION_PATH,
     AccountSyncOperation,
 )
-from ms_markets_connectors.contracts.explorer import AccountCapabilities, ExplorerCatalog
+from ms_markets_connectors.contracts.explorer import (
+    AccountAccess,
+    AccountCapabilities,
+    ConnectorConfiguration,
+    ExplorerCatalog,
+)
 from ms_markets_connectors.contracts.resources import CapabilitySummary
 from ms_markets_connectors.services.ownership import AccountOwner
 
 from .account_routes import account_router
-from .accounts import approvals
+from .binding import Wallet
+from .credentials import production_cipher
 from .hosted import HostedLedger
 from .ledger import Busy, Ledger
 from .markets import MarketsPublisher
@@ -51,7 +58,7 @@ class Runtime:
     ledger: Ledger | HostedLedger
     reader: InfoReader
     markets: MarketsPublisher
-    approved: dict[str, str] = field(default_factory=approvals)
+    cipher: AESGCM | None = field(default=None, repr=False)
 
     def ready(self):
         return self.ledger.ready() and self.markets.ready()
@@ -60,7 +67,12 @@ class Runtime:
         def capture(address, *, since_ms):
             # Ledger.run has already authorized the local binding and claimed the account.
             self.markets.verify_account(uid, address)
-            return self.reader.read(address, since_ms=since_ms)
+            wallet = Wallet.parse(address, actor)
+            report = self.reader.read(wallet.address, network=wallet.network, since_ms=since_ms)
+            if report["address"] != wallet.address:
+                raise ValueError("Unexpected address")
+            # Freeze the complete locator so replay cannot cross owners or networks.
+            return dict(report, address=address)
 
         return self.ledger.run(uid, actor, capture, self.markets.publish)
 
@@ -69,7 +81,7 @@ def configured():
     if os.getenv("HYPERLIQUID_STORAGE") == "metatables":
         from .production import production_publisher
 
-        return Runtime(HostedLedger(), InfoReader(), production_publisher())
+        return Runtime(HostedLedger(), InfoReader(), production_publisher(), production_cipher())
     components = Runtime(database(), InfoReader(), publisher())
     if not components.ledger.ready():
         raise RuntimeError("Run the provider migration before serving")
@@ -104,12 +116,26 @@ def create_app(runtime: Runtime | None = None):
             content={"detail": {"code": "invalid_request", "message": "Invalid request."}},
         )
 
+    @app.get("/v1/project-state/configuration")
+    def configuration() -> ConnectorConfiguration:
+        actor = owner()
+        return ConnectorConfiguration(
+            request_user_uid=str(actor.user_uid),
+            account_family="perpetuals",
+            paper_environment="testnet",
+            account_access=AccountAccess(
+                read_auth="public_address",
+                networks=["mainnet", "testnet"],
+                api_wallet_enrollment=not actor.is_external
+                and app.state.runtime.cipher is not None,
+                trading_enabled=False,
+            ),
+        )
+
     @app.get("/v1/project-state/capabilities")
     def capabilities() -> ExplorerCatalog:
         actor = owner()
-        register = (
-            not actor.is_external and str(actor.user_uid) in app.state.runtime.approved.values()
-        )
+        register = not actor.is_external and bool(actor.user_uid)
         summary = CapabilitySummary(
             key="accounts",
             name="Accounts",

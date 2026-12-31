@@ -4,7 +4,6 @@ An operator provisions accounts and approves a frozen instrument plan. Workers
 only publish positions against verified, UID-pinned contracts.
 """
 
-import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Lock
@@ -27,8 +26,8 @@ from msm.client import LazyRemoteBackend
 from pydantic import BaseModel, Field, StrictInt
 
 from . import holdings
+from .binding import PREFIX, Wallet
 
-PREFIX = "HYPERLIQUID:PERP:"
 _registration_lock = Lock()
 
 
@@ -74,8 +73,7 @@ class Config(BaseModel, extra="forbid", frozen=True):
 
 
 def _account_key(address: str) -> str:
-    if not re.fullmatch("0x[0-9a-f]{40}", address):
-        raise ValueError("Expected a normalized address")
+    Wallet.parse(address)
     return PREFIX + address
 
 
@@ -107,26 +105,28 @@ class MarketsPublisher:
             account is None
             or account.uid != UUID(uid)
             or account.unique_identifier != key
-            or account.is_paper
+            or account.is_paper != Wallet.parse(address).paper
             or not account.account_is_active
         ):
             raise ValueError("Markets account binding mismatch")
         return account
 
     def provision_account(self, address: str, account_name: str) -> str:
-        """Requires operator authorization. Never reactivate or rename an existing account."""
+        """Requires an authenticated binding scope. Never reactivate or rename an existing account."""
         key = _account_key(address)
         row = Account.get_by_unique_identifier(key)
         if row is None:
             row = Account.create(
                 unique_identifier=key,
                 account_name=account_name,
-                is_paper=False,
+                is_paper=Wallet.parse(address).paper,
                 account_is_active=True,
             )
         return str(self.verify_account(str(row.uid), address).uid)
 
-    def _inspect(self, contracts: dict[str, Contract], universe: list | None) -> dict:
+    def _inspect(
+        self, contracts: dict[str, Contract], universe: list | None, *, paper=False
+    ) -> dict:
         cfg = self.config
         calendar = Calendar.get_by_uid(cfg.calendar_uid)
         collateral = Asset.get_by_uid(cfg.margin_asset_uid)
@@ -171,6 +171,9 @@ class MarketsPublisher:
                 if universe is None
                 else (universe[contract.native_id] if contract.native_id < len(universe) else {})
             )
+            # Paper accounts share verified instrument terms, never native market indexes.
+            if paper and universe is not None:
+                native = next((row for row in universe if row["name"] == coin), {})
             if native is not None and (
                 native.get("name") != coin or native.get("szDecimals") != contract.sz_decimals
             ):
@@ -234,9 +237,10 @@ class MarketsPublisher:
                 raise ValueError("Contract readback mismatch")
             return config
 
-    def _require_registered(self, contracts, universe):
+    def _require_registered(self, contracts, universe, *, paper=False):
         if any(c.asset_uid is None for c in contracts.values()) or any(
-            row["status"] != "unchanged" for row in self._inspect(contracts, universe).values()
+            row["status"] != "unchanged"
+            for row in self._inspect(contracts, universe, paper=paper).values()
         ):
             raise ValueError("Unregistered or incompatible contract")
 
@@ -246,7 +250,9 @@ class MarketsPublisher:
             coin: self.config.contracts[coin] for coin in required if coin in self.config.contracts
         }
         if known:
-            self._require_registered(known, report["universe"])
+            self._require_registered(
+                known, report["universe"], paper=Wallet.parse(report["address"]).paper
+            )
         return sorted(required - known.keys())
 
     def ready(self) -> bool:
@@ -277,7 +283,7 @@ class MarketsPublisher:
             )
         if not positions:
             return str(holdings.publish_flat(account.uid, at))
-        self._require_registered(contracts, snapshot["universe"])
+        self._require_registered(contracts, snapshot["universe"], paper=account.is_paper)
         uids = {PREFIX + coin: c.asset_uid for coin, c in contracts.items()}
         expected = {
             p.asset_identifier: (uids[p.asset_identifier], p.quantity, p.direction)
@@ -307,6 +313,7 @@ class MarketsPublisher:
             account={
                 "unique_identifier": account.unique_identifier,
                 "account_name": account.account_name,
+                "is_paper": account.is_paper,
             },
             holdings_date=at,
             positions=positions,
@@ -325,6 +332,7 @@ class MarketsPublisher:
         if (
             receipt.account.uid != account.uid
             or receipt.account.unique_identifier != account.unique_identifier
+            or receipt.account.is_paper != account.is_paper
             or receipt.holdings_date != at
             or receipt.asset_uids != uids
             or str(receipt.holdings_set_uid) != readback()

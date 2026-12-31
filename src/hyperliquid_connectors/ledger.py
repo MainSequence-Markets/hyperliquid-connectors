@@ -8,7 +8,6 @@ lease during a network call. The same frozen request may reach Markets twice.
 
 import json
 import logging
-import re
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -22,6 +21,8 @@ from ms_markets_connectors.contracts.account_sync import AccountSyncOperation, A
 from ms_markets_connectors.operations.steps import finished_steps
 from ms_markets_connectors.services.ownership import AccountOwner, OwnerPolicy
 from ms_markets_connectors.services.sync import ALLOCATE_STEP, CAPTURE_STEP, SIZE_STEP
+
+from .binding import Wallet
 
 metadata = sa.MetaData()
 Column = sa.Column
@@ -43,6 +44,13 @@ bindings = sa.Table(
     Column("token", sa.Text),
     Column("expires", sa.BigInteger),
     sa.UniqueConstraint("source", "environment", "address"),
+)
+wallets = sa.Table(
+    "hl_api_wallets",
+    metadata,
+    Column("account", sa.ForeignKey(bindings.c.uid), primary_key=True),
+    Column("agent", sa.Text, nullable=False),
+    Column("envelope", sa.Text, nullable=False),
 )
 operations = sa.Table(
     "hl_operations",
@@ -266,7 +274,11 @@ class Ledger:
                 operations.create(db)
                 fills.create(db)
                 db.execute(version.update().values(revision=2))
-            elif revision != 2:
+                revision = 2
+            if revision == 2:
+                wallets.create(db)
+                db.execute(version.update().values(revision=3))
+            elif revision != 3:
                 raise RuntimeError("Unknown schema revision.")
         if not self.ready():
             raise RuntimeError("Incompatible schema.")
@@ -274,7 +286,7 @@ class Ledger:
     def ready(self):
         try:
             with self.engine.connect() as db:
-                if db.execute(sa.select(version)).scalars().all() != [2]:
+                if db.execute(sa.select(version)).scalars().all() != [3]:
                     return False
                 inspector = sa.inspect(db)
                 for table in metadata.sorted_tables:
@@ -309,12 +321,8 @@ class Ledger:
 
     def enroll(self, uid, owner: AccountOwner, address):
         address = address.lower()
-        if (
-            not re.fullmatch("0x[0-9a-f]{40}", address)
-            or str(UUID(uid)) != uid
-            or not owner.gateway_uid
-            or not owner.user_uid
-        ):
+        Wallet.parse(address, owner)
+        if str(UUID(uid)) != uid or not owner.gateway_uid or not owner.user_uid:
             raise ValueError("Invalid registration.")
         try:
             with self._write() as db:
@@ -349,6 +357,51 @@ class Ledger:
             )
             return _binding_pages(query, bindings.c.uid, lambda q: db.execute(q).mappings().all())
 
+    def own_legacy(self, address, owner):
+        with self.engine.connect() as db:
+            return (
+                db.execute(
+                    sa.select(bindings.c.uid).filter_by(
+                        source=source,
+                        environment=self.environment,
+                        address=address,
+                        **owner.column_values(),
+                    )
+                ).scalar_one_or_none()
+                is not None
+            )
+
+    def wallet_agents(self, uids, owner):
+        accounts = (
+            sa.select(bindings.c.uid)
+            .filter_by(
+                source=source, environment=self.environment, revoked=False, **owner.column_values()
+            )
+            .where(bindings.c.uid.in_(uids))
+        )
+        with self.engine.connect() as db:
+            return dict(
+                db.execute(
+                    sa.select(wallets.c.account, wallets.c.agent).where(
+                        wallets.c.account.in_(accounts)
+                    )
+                ).all()
+            )
+
+    def wallet_agent(self, uid, owner):
+        with self.engine.connect() as db:
+            self._binding(db, uid, owner)
+            return db.execute(
+                sa.select(wallets.c.agent).filter_by(account=uid)
+            ).scalar_one_or_none()
+
+    def set_wallet(self, uid, owner, credential=None):
+        with self._write() as db:
+            self._binding(db, uid, owner, lock=True)
+            db.execute(wallets.delete().where(wallets.c.account == uid))
+            if credential:
+                db.execute(wallets.insert().values(account=uid, **credential))
+
     def registration_uid(self, address, owner):
         with self.engine.connect() as db:
             uid = db.execute(
@@ -378,6 +431,7 @@ class Ledger:
     def revoke(self, uid, owner):
         with self._write() as db:
             self._binding(db, uid, owner, lock=True)
+            db.execute(wallets.delete().where(wallets.c.account == uid))
             db.execute(
                 bindings.update().where(bindings.c.uid == uid).values(revoked=True, token=None)
             )

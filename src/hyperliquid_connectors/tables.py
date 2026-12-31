@@ -28,11 +28,11 @@ class Binding(PlatformManagedMetaTable, Base):
     __tablename__ = schema_table_name(NS, "bindings")
     __metatable_namespace__ = NS
     __metatable_identifier__ = "hyperliquid.bindings"
-    __metatable_description__ = "One private binding per Markets account with its owner, mainnet public address and latest capture lease."
+    __metatable_description__ = "One private binding per Markets account with its owner, wallet locator and latest capture lease."
     __metatable_labels__ = ["hyperliquid", "accounts"]
     uid = col("Account UID", "Markets account UID.", primary=True)
     owner = col("Owner", "Verified Main Sequence owner UID.")
-    address = col("Address", "Normalized mainnet address.")
+    address = col("Address", "Legacy mainnet address or network, owner scope and public address.")
     revoked = col("Revoked", "Whether future sync and readback are denied.", sa.Boolean)
     checkpoint = col(
         "Checkpoint", "Last captured venue time in Unix milliseconds.", sa.BigInteger, optional=True
@@ -84,5 +84,21 @@ class Fill(PlatformManagedMetaTable, Base):
     data = col("Fill", "Normalized execution economics in venue units.")
 
 
+class ApiWallet(PlatformManagedMetaTable, Base):
+    __tablename__ = schema_table_name(NS, "api_wallets")
+    __metatable_namespace__ = NS
+    __metatable_identifier__ = "hyperliquid.api_wallets"
+    __metatable_description__ = (
+        "Optional delegated signing credentials sealed by the API per account."
+    )
+    __metatable_labels__ = ["hyperliquid", "accounts"]
+    account = col("Account", "Bound Markets account UID.", primary=True, fk=Binding.uid)
+    agent = col("API wallet", "Delegated public address at enrollment.")
+    envelope = col(
+        "Sealed credential",
+        "Authenticated ciphertext scoped to the owner, account, network and agent.",
+    )
+
+
 def models():
-    return [Binding, Operation, Fill]
+    return [Binding, Operation, Fill, ApiWallet]

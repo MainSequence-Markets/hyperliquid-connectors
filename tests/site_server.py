@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import httpx
 import uvicorn
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi.middleware.cors import CORSMiddleware
 from msm.api.remote import use_remote_backend
 from msm.client import LazyRemoteBackend
@@ -53,6 +54,12 @@ def main():
                     else [{"position": {"coin": "ETH", "szi": "-0.032"}}],
                 },
                 "userFillsByTime": [],
+                "extraAgents": [
+                    {
+                        "address": "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                        "validUntil": 4102444800000,
+                    }
+                ],
             }[body["type"]],
         )
 
@@ -60,7 +67,12 @@ def main():
         db = Ledger(f"sqlite:///{work}/accounts.db")
         db.migrate()
         app = create_app(
-            Runtime(db, InfoReader(httpx.MockTransport(info)), publisher, {ADDRESS: OWNER})
+            Runtime(
+                db,
+                InfoReader(httpx.MockTransport(info)),
+                publisher,
+                AESGCM(AESGCM.generate_key(bit_length=256)),
+            )
         )
         app.add_middleware(
             CORSMiddleware,

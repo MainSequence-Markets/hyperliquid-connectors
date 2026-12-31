@@ -7,8 +7,10 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request
 from mainsequence_command_center.fastapi import api_error, dependency_unavailable, not_found
 from ms_markets_connectors.contracts.explorer import (
+    AccountKeysRemoved,
     AccountPage,
     AddressAccountResponse,
+    ApiWalletEnrollment,
     HoldingsPage,
     RegistrationReview,
 )
@@ -21,6 +23,8 @@ from ms_markets_connectors.fastapi.resources import (
 )
 
 from .accounts import Accounts, Blocked, Registration
+from .credentials import InvalidAgent
+from .ledger import Busy
 
 logger = logging.getLogger(__name__)
 Limit = Annotated[int, Query(ge=1, le=100)]
@@ -56,6 +60,16 @@ def _invoke(request, owner, action, *args, **kwargs):
         return action(Accounts(request.app.state.runtime, owner), *args, **kwargs)
     except PermissionError:
         raise not_found("Resource not found.") from None
+    except InvalidAgent:
+        raise api_error(
+            status_code=400,
+            code="invalid_agent",
+            message="A matching active named API wallet is required on this network.",
+        ) from None
+    except Busy:
+        raise api_error(
+            status_code=409, code="account_busy", message="Account changed. Refresh and retry."
+        ) from None
     except Blocked:
         raise api_error(
             status_code=409,
@@ -124,6 +138,16 @@ def account_router(owner):
     @router.post("", status_code=201)
     def register(request: Request, body: Registration) -> AddressAccountResponse:
         return _invoke(request, owner(), Accounts.register, body)
+
+    @router.post("/{account_uid}/actions/enroll-api-wallet")
+    def enroll_wallet(
+        request: Request, account_uid: UUID, body: ApiWalletEnrollment
+    ) -> AddressAccountResponse:
+        return _invoke(request, owner(), Accounts.enroll_wallet, str(account_uid), body)
+
+    @router.post("/{account_uid}/actions/remove-keys")
+    def remove_keys(request: Request, account_uid: UUID) -> AccountKeysRemoved:
+        return _invoke(request, owner(), Accounts.remove_keys, str(account_uid))
 
     @router.get("/{account_uid}")
     def detail(request: Request, account_uid: UUID) -> AddressAccountResponse:

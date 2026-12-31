@@ -1,11 +1,9 @@
 """Owner-scoped account enrollment and public projections for the Command Center site."""
 
-import json
-import os
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from ms_markets_connectors.contracts.account_sync import AccountSyncOperation
@@ -17,9 +15,11 @@ from ms_markets_connectors.contracts.explorer import (
 )
 from ms_markets_connectors.services.ownership import AccountOwner
 from msm.api.accounts import Account, AccountHoldingsSnapshots
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from pydantic import field_validator
 
 from . import holdings
+from .binding import Wallet
+from .credentials import seal
 from .ledger import _timestamp
 from .markets import PREFIX, _account_key
 
@@ -30,8 +30,6 @@ HISTORY_LIMIT = 100
 
 
 class Registration(AddressRegistration):
-    network: Literal["mainnet"]
-
     @field_validator("address")
     @classmethod
     def normalize(cls, value):
@@ -47,34 +45,16 @@ class Registration(AddressRegistration):
         return value.strip()
 
 
-class Approval(BaseModel):
-    """Server-only authorization, never accepted by a route."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    owner_uid: UUID
-    address: str = Field(pattern=r"^0x[0-9a-f]{40}$")
-
-
-def approvals() -> dict[str, str]:
-    entries = TypeAdapter(list[Approval]).validate_python(
-        json.loads(os.environ.get("HYPERLIQUID_REGISTRATION_APPROVALS", "[]"))
-    )
-    verified = {entry.address: str(entry.owner_uid) for entry in entries}
-    if len(verified) != len(entries) or "0x" + "0" * 40 in verified:
-        raise ValueError("Invalid address authorization")
-    return verified
-
-
 class Blocked(Exception):
     """A reviewed registration cannot be committed."""
 
 
-def describe(row, uid, address, *, snapshot_time=None, equity=None, status=None):
+def describe(row, uid, address, *, agent=None, snapshot_time=None, equity=None, status=None):
     if (
         row is None
         or str(row.uid) != uid
         or row.unique_identifier != _account_key(address)
-        or row.is_paper
+        or row.is_paper != Wallet.parse(address).paper
     ):
         raise ValueError("Inconsistent Markets binding")
     return AddressAccountResponse(
@@ -83,8 +63,10 @@ def describe(row, uid, address, *, snapshot_time=None, equity=None, status=None)
         unique_identifier=row.unique_identifier,
         account_name=row.account_name,
         account_is_active=row.account_is_active,
-        is_paper=False,
-        network="mainnet",
+        is_paper=row.is_paper,
+        network=Wallet.parse(address).network,
+        address=Wallet.parse(address).address,
+        api_wallet_address=agent,
         credential_source="none",
         currency="USD",
         equity=equity,
@@ -109,6 +91,7 @@ class Accounts:
             rows = Account.get_many_by_unique_identifier(
                 [_account_key(b["address"]) for b in batch]
             )
+            agents = self.runtime.ledger.wallet_agents([b["uid"] for b in batch], self.owner)
             for b in batch:
                 key = _account_key(b["address"])
                 last = b["checkpoint"]
@@ -117,6 +100,7 @@ class Accounts:
                         rows[key],
                         b["uid"],
                         b["address"],
+                        agent=agents.get(b["uid"]),
                         snapshot_time=_timestamp(last) if last is not None else None,
                     )
                 )
@@ -131,6 +115,7 @@ class Accounts:
         db = self.runtime.ledger
         address = db.binding(uid, self.owner)
         row = Account.get_by_uid(UUID(uid))
+        agent = db.wallet_agent(uid, self.owner)
         # A staged but unresolved publication can precede the last confirmed receipt.
         for payload in db.last_published(uid, self.owner):
             op = AccountSyncOperation.model_validate_json(payload)
@@ -145,39 +130,65 @@ class Accounts:
                 row,
                 uid,
                 address,
+                agent=agent,
                 snapshot_time=receipt.time_index,
                 equity=(receipt.extra or {}).get("equity"),
                 status="Flat" if receipt.holdings_rows == 0 else "Positions open",
             )
-        return describe(row, uid, address, status="No confirmed snapshot")
+        return describe(row, uid, address, agent=agent, status="No confirmed snapshot")
+
+    def enroll_wallet(self, uid, body):
+        db = self.runtime.ledger
+        locator = db.binding(uid, self.owner)
+        if self.runtime.cipher is None:
+            raise Blocked
+        self.runtime.markets.verify_account(uid, locator)
+        credential = seal(self.runtime.cipher, self.runtime.reader, uid, self.owner, locator, body)
+        db.set_wallet(uid, self.owner, credential)
+        return self.detail(uid)
+
+    def remove_keys(self, uid):
+        self.runtime.ledger.set_wallet(uid, self.owner)
+        return dict(account_uid=uid, keys_removed=True)
+
+    def locator(self, request):
+        if self.owner.is_external or not self.owner.user_uid:
+            raise PermissionError
+        wallet = Wallet(request.network, request.address)
+        if not wallet.paper and self.runtime.ledger.own_legacy(request.address, self.owner):
+            return request.address
+        return wallet.scoped(self.owner)
 
     def review(self, request: Registration):
-        address = request.address
-        if self.owner.is_external or self.runtime.approved.get(address) != str(self.owner.user_uid):
-            raise PermissionError
+        address = self.locator(request)
         uid = self.runtime.ledger.registration_uid(address, self.owner)
         key = _account_key(address)
         existing = Account.get_by_unique_identifier(key)
         if uid is not None and (not existing or str(existing.uid) != uid):
             raise PermissionError
+        identity = dict(
+            account_unique_identifier=key,
+            is_paper=request.network == "testnet",
+            network=request.network,
+            address=request.address,
+            credential_source="none",
+        )
         if existing:
             self.runtime.markets.verify_account(str(existing.uid), address)
             if existing.account_name != request.account_name:
                 return RegistrationReview(
-                    account_unique_identifier=key,
-                    is_paper=False,
+                    **identity,
                     unresolved_symbols=[],
                     allowed=False,
                     would_write_holdings=0,
                     blockers=["This address already has a Markets account. Use its existing name."],
                 )
-        report = self.runtime.reader.review(address)
-        if report["address"] != address:
+        report = self.runtime.reader.review(request.address, network=request.network)
+        if report["address"] != request.address:
             raise ValueError("Unexpected address")
-        unresolved = self.runtime.markets.unresolved(report)
+        unresolved = self.runtime.markets.unresolved(dict(report, address=address))
         return RegistrationReview(
-            account_unique_identifier=key,
-            is_paper=False,
+            **identity,
             equity=report["equity"],
             unresolved_symbols=unresolved,
             allowed=not unresolved,
@@ -189,7 +200,7 @@ class Accounts:
         review = self.review(request)
         if not review.allowed or review.unresolved_symbols:
             raise Blocked
-        address = request.address
+        address = review.account_unique_identifier.removeprefix(PREFIX)
         uid = self.runtime.markets.provision_account(address, request.account_name)
         # An existing UID can win a race with account creation. Never silently rename it.
         if self.runtime.markets.verify_account(uid, address).account_name != request.account_name:

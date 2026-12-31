@@ -102,6 +102,9 @@ def test_release_round_trip(live_components, api):
         app,
         additional={
             ("GET", READY),
+            ("GET", "/v1/project-state/configuration"),
+            ("POST", "/v1/accounts/{account_uid}/actions/enroll-api-wallet"),
+            ("POST", "/v1/accounts/{account_uid}/actions/remove-keys"),
             ("POST", OPERATION_PATH + "/actions/recover"),
             ("GET", "/v1/accounts"),
             ("GET", "/v1/accounts/discovery"),
@@ -260,11 +263,10 @@ def test_requester_precedes_caller(live_components, monkeypatch, empty_hosted_st
     api.headers.clear()
     api.snapshots.clear()
     env.calls.clear()
-    runtime = Runtime(empty_hosted_store, env.reader, env.markets, {ADDRESS: USER})
+    runtime = Runtime(empty_hosted_store, env.reader, env.markets)
     body = {"account_name": "Hosted", "address": ADDRESS, "network": "mainnet"}
     with TestClient(create_app(runtime)) as session:
         accounts = "/v1/accounts"
-        assert session.post(accounts, headers=assertion(caller), json=body).status_code == 404
         assert session.get(accounts, headers=assertion(caller)).json()["items"] == []
         assert not env.calls
         review = session.post(
@@ -285,7 +287,7 @@ def test_requester_precedes_caller(live_components, monkeypatch, empty_hosted_st
             ]
             == -1
         )
-    reopened = Runtime(application.HostedLedger(), env.reader, env.markets, {ADDRESS: USER})
+    reopened = Runtime(application.HostedLedger(), env.reader, env.markets)
     with TestClient(create_app(reopened)) as session:
         assert session.get(detail, headers=assertion(USER)).json()["status"] == "Positions open"
         env.state["assetPositions"].clear()

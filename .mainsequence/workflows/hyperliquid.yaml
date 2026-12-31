@@ -45,6 +45,9 @@ resources:
           policy: reader
         - repository: ms-markets-backend
           policy: reader
+      secrets:
+        - name: HYPERLIQUID_CONNECTORS_DATA_KEY
+          policy: value_reader
     spec:
       source_path: api/app/main.py
       automatic_deployment: true

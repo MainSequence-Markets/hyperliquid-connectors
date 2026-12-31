@@ -2,7 +2,6 @@
 
 import json
 import logging
-import re
 from time import time
 from uuid import UUID, uuid4
 
@@ -16,6 +15,7 @@ from metatables.compiled_sql.v1 import (
 )
 from ms_markets_connectors.contracts.account_sync import AccountSyncOperation
 
+from .binding import Wallet
 from .ledger import (
     Busy,
     _binding_pages,
@@ -27,7 +27,9 @@ from .ledger import (
     _terminal,
     _verified_replay,
 )
-from .tables import Binding, Fill, Operation
+from .tables import ApiWallet, Binding, Fill, Operation
+
+wallets = ApiWallet.__table__
 
 bindings, fills, operations = (model.__table__ for model in (Binding, Fill, Operation))
 
@@ -101,7 +103,7 @@ class HostedLedger:
     lease_seconds = 360
 
     def ready(self):
-        for table in (bindings, operations, fills):
+        for table in (bindings, operations, fills, wallets):
             _read(sa.select(table).where(sa.false()))
         return True
 
@@ -119,6 +121,39 @@ class HostedLedger:
             bindings.c.owner == _actor(owner), bindings.c.revoked.is_(False)
         )
         return _binding_pages(query, bindings.c.uid, _read)
+
+    def own_legacy(self, address, owner):
+        return bool(
+            _read(sa.select(bindings.c.uid).filter_by(address=address, owner=_actor(owner)))
+        )
+
+    def wallet_agents(self, uids, owner):
+        accounts = sa.select(bindings.c.uid).where(
+            bindings.c.uid.in_(uids),
+            bindings.c.owner == _actor(owner),
+            bindings.c.revoked.is_(False),
+        )
+        rows = _read(
+            sa.select(wallets.c.account, wallets.c.agent).where(wallets.c.account.in_(accounts))
+        )
+        return {r["account"]: r["agent"] for r in rows}
+
+    def wallet_agent(self, uid, owner):
+        self._binding(uid, owner)
+        rows = _read(sa.select(wallets.c.agent).where(wallets.c.account == uid))
+        return rows[0]["agent"] if rows else None
+
+    def set_wallet(self, uid, owner, credential=None, *, revoke=False):
+        row = self._binding(uid, owner)
+        if not revoke and row["token"] and row["expires"] > int(time() * 1000):
+            raise Busy(row["active"])
+        changes = dict(revoked=True, token=None) if revoke else {}
+        writes = [_advance(row, **changes)]
+        if self.wallet_agent(uid, owner):
+            writes.append((wallets.delete().where(wallets.c.account == uid), 1))
+        if credential:
+            writes.append((wallets.insert().values(account=uid, **credential), 1))
+        _write(*writes)
 
     def registration_uid(self, address, owner):
         rows = _read(sa.select(bindings.c.uid).filter_by(address=address))
@@ -144,7 +179,8 @@ class HostedLedger:
         return [row["payload"] for row in rows]
 
     def enroll(self, uid, owner, address):
-        if not re.fullmatch("0x[0-9a-f]{40}", address) or str(UUID(uid)) != uid:
+        Wallet.parse(address, owner)
+        if str(UUID(uid)) != uid:
             raise ValueError("Invalid registration")
         if _read(sa.select(bindings.c.uid).filter_by(uid=uid)):
             if self._binding(uid, owner)["address"] != address:
@@ -165,8 +201,7 @@ class HostedLedger:
         )
 
     def revoke(self, uid, owner):
-        row = self._binding(uid, owner)
-        _write(_advance(row, revoked=True, token=None))
+        self.set_wallet(uid, owner, revoke=True)
 
     def _operation(self, key, owner):
         rows = _read(sa.select(operations).filter_by(uid=key, owner=_actor(owner)))

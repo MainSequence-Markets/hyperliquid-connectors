@@ -79,7 +79,7 @@ def test_upgrade(url):
     service.migrate()
     assert service.ready() and service.binding(UID, OWNER) == ADDRESS
     with service.engine.begin() as db:
-        db.execute(version.update().values(revision=3))
+        db.execute(version.update().values(revision=4))
     assert not service.ready()
     with pytest.raises(RuntimeError):
         service.migrate()

@@ -9,7 +9,10 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-_INFO = "https://api.hyperliquid.xyz/info"
+_INFO = {
+    "mainnet": "https://api.hyperliquid.xyz",
+    "testnet": "https://api.hyperliquid-testnet.xyz",
+}
 _LIMIT = 2_000
 _RETENTION = 10_000
 _MAX_BYTES = 4 * 1024 * 1024
@@ -46,7 +49,7 @@ def _fetch(client, deadline, body, model):
         timeout = min(5.0, _remaining(deadline))
         delay = 0.5 * 2**attempt
         try:
-            with client.stream("POST", _INFO, json=body, timeout=timeout) as response:
+            with client.stream("POST", "/info", json=body, timeout=timeout) as response:
                 if response.status_code == 200:
                     if response.headers.get("content-encoding", "identity") != "identity":
                         raise VenueError("Unexpected response encoding")
@@ -82,6 +85,11 @@ class _Asset(BaseModel):
     name: _Coin
     szDecimals: int = Field(ge=0, le=8)
     isDelisted: bool = False
+
+
+class _Agent(BaseModel):
+    address: str = Field(pattern=r"^0x[0-9a-fA-F]{40}$")
+    validUntil: _UInt
 
 
 class _Meta(BaseModel):
@@ -199,8 +207,23 @@ class InfoReader:
     def __init__(self, transport: httpx.BaseTransport | None = None):
         self.transport = transport
 
-    def _client(self):
+    def active_agent(self, address: str, agent: str, *, network: str) -> bool:
+        """Only named extra agents have a verifiable delegation expiry."""
+        with self._client(network) as client:
+            rows = _fetch(
+                client,
+                time.monotonic() + 15,
+                {"type": "extraAgents", "user": address},
+                TypeAdapter(list[_Agent]),
+            )
+        return any(
+            row.address.lower() == agent and row.validUntil > int(time.time() * 1000)
+            for row in rows
+        )
+
+    def _client(self, network="mainnet"):
         return httpx.Client(
+            base_url=_INFO[network],
             transport=self.transport,
             trust_env=False,
             follow_redirects=False,
@@ -213,21 +236,23 @@ class InfoReader:
                 asset.model_dump() for asset in _catalog(client, time.monotonic() + 15).values()
             ]
 
-    def review(self, address: str) -> dict:
+    def review(self, address: str, *, network="mainnet") -> dict:
         """Registration checks positions and equity without collecting trade history."""
-        return self._read(address, since_ms=None, include_fills=False)
+        return self._read(address, since_ms=None, include_fills=False, network=network)
 
-    def read(self, address: str, *, since_ms: int | None = None) -> dict:
-        return self._read(address, since_ms=since_ms, include_fills=True)
+    def read(self, address: str, *, since_ms: int | None = None, network="mainnet") -> dict:
+        return self._read(address, since_ms=since_ms, include_fills=True, network=network)
 
-    def _read(self, address: str, *, since_ms: int | None, include_fills: bool) -> dict:
+    def _read(
+        self, address: str, *, since_ms: int | None, include_fills: bool, network: str
+    ) -> dict:
         if not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
             raise ValueError("Invalid address")
         if since_ms is not None and (type(since_ms) is not int or since_ms < 0):
             raise ValueError("Invalid window start")
         address = address.lower()
         deadline = time.monotonic() + 30
-        with self._client() as client:
+        with self._client(network) as client:
             assets = _catalog(client, deadline)
             state = _fetch(
                 client,
